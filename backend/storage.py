@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from .gigaam import TRANSCRIPTION_MODELS
 from .project_locks import project_lock
 
 
@@ -28,6 +29,7 @@ PAGE_SIZE_VALUES: set[str] = {"10", "20", "50", "100", "500", "1000", "all"}
 DEFAULT_SETTINGS: dict[str, str] = {
     "materials_include_transcript": "on",
     "materials_transcript_format": "txt",
+    "default_transcription_model": "studio",
     "default_language": "ru",
     "default_quality": "accurate",
     "default_timestamps": "segments",
@@ -88,6 +90,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
 SETTING_VALUES: dict[str, set[str]] = {
     "materials_include_transcript": {"on", "off"},
     "materials_transcript_format": {"txt", "docx"},
+    "default_transcription_model": set(TRANSCRIPTION_MODELS),
     "default_language": {"ru", "en", "auto"},
     "default_quality": {"fast", "accurate"},
     "default_timestamps": {"none", "segments", "words"},
@@ -137,6 +140,17 @@ PATH_SETTING_KEYS = {"managed_storage_root", "temporary_storage_root"}
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def recording_identity(path: Path) -> dict[str, int]:
+    info = path.stat()
+    return {
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "size": info.st_size,
+        "modified_ns": info.st_mtime_ns,
+        "changed_ns": info.st_ctime_ns,
+    }
 
 
 class _ClosingConnection(sqlite3.Connection):
@@ -208,6 +222,16 @@ def init_db() -> None:
                 kind TEXT NOT NULL,
                 path TEXT NOT NULL,
                 UNIQUE(job_id, kind)
+            );
+
+            CREATE TABLE IF NOT EXISTS webinar_reuses (
+                external_project_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                source_identity TEXT NOT NULL,
+                job_id TEXT REFERENCES jobs(id) ON DELETE SET NULL,
+                finished_at TEXT,
+                PRIMARY KEY (external_project_id, request_id, source_path)
             );
 
             CREATE TABLE IF NOT EXISTS speaker_aliases (
@@ -1694,6 +1718,63 @@ def get_job(job_id: str) -> dict[str, Any]:
         if row is None:
             raise KeyError(job_id)
         return _job_from_row(db, row)
+
+
+def completed_recordings(source: Path, size: int) -> list[dict[str, Any]]:
+    """Шорт-лист результатов без загрузки связанных артефактов."""
+    with connect() as db:
+        rows = db.execute(
+            """
+            SELECT id, stored_path, options_json, detected_language, created_at, finished_at
+            FROM jobs
+            WHERE status = 'completed'
+                AND (json_extract(options_json, '$._recording_identity.size') IS NULL
+                     OR json_extract(options_json, '$._recording_identity.size') = ?)
+                AND EXISTS (
+                    SELECT 1 FROM outputs WHERE job_id = jobs.id AND kind IN ('json', 'srt')
+                )
+            ORDER BY (stored_path = ? COLLATE NOCASE) DESC, finished_at DESC, rowid DESC
+            """,
+            (size, str(source)),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def webinar_reuse(external_project_id: str, request_id: str, source_path: str) -> dict[str, Any] | None:
+    with connect() as db:
+        row = db.execute(
+            """SELECT job_id, finished_at, source_identity FROM webinar_reuses
+               WHERE external_project_id = ? AND request_id = ? AND source_path = ?""",
+            (external_project_id, request_id, source_path),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def webinar_request_job(external_project_id: str, request_id: str, source: Path) -> dict[str, Any] | None:
+    with connect() as db:
+        row = db.execute(
+            """SELECT * FROM jobs WHERE stored_path = ? COLLATE NOCASE
+               AND json_extract(options_json, '$.integration_source') = 'webinar_analyzer'
+               AND COALESCE(json_extract(options_json, '$.integration_project_id'), '') = ?
+               AND json_extract(options_json, '$.integration_request_id') = ?
+               ORDER BY rowid DESC LIMIT 1""",
+            (str(source), external_project_id, request_id),
+        ).fetchone()
+        return _job_from_row(db, row) if row is not None else None
+
+
+def remember_webinar_reuse(
+    external_project_id: str, request_id: str, source_path: str,
+    source_identity: dict[str, int], job: dict[str, Any],
+) -> None:
+    with connect() as db:
+        db.execute(
+            """INSERT INTO webinar_reuses
+               (external_project_id, request_id, source_path, source_identity, job_id, finished_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (external_project_id, request_id, source_path,
+             json.dumps(source_identity), job["id"], job["finished_at"]),
+        )
 
 
 def list_jobs(session_id: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:

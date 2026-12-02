@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -19,6 +20,7 @@ from . import (
     cancellation,
     diarization,
     exporter,
+    gigaam,
     gpu_turns,
     hallucinations,
     longform,
@@ -512,6 +514,8 @@ def _collect_segments(
     time_shift: float,
     window_start: float,
     word_timestamps: bool,
+    *,
+    word_window_end: float | None = None,
 ) -> list[dict[str, Any]]:
     """Собрать сегменты одного прохода, сдвинув их на шкалу всего куска.
 
@@ -532,22 +536,38 @@ def _collect_segments(
         cancellation.check(job_id)
         start = float(segment.start) + time_shift
         end = float(segment.end) + time_shift
-        if not longform.owns(start, end, window_start):
+        text = segment.text
+        segment_words = segment.words if word_timestamps else None
+        if word_window_end is not None and segment_words:
+            # Сегменты VAD могут пересекать весь запас вокруг стыка.
+            # Приписываем окну только слова, середина которых попала в него.
+            owned = [
+                word for word in segment_words
+                if window_start <= time_shift + (word.start + word.end) / 2 < word_window_end
+            ]
+            if not owned:
+                continue
+            if len(owned) != len(segment_words):
+                text = " ".join(word.word.strip() for word in owned)
+            if start < window_start or end > word_window_end:
+                start, end = owned[0].start + time_shift, owned[-1].end + time_shift
+            segment_words = owned
+        elif not longform.owns(start, end, window_start) or (
+            word_window_end is not None and (start + end) / 2 >= word_window_end
+        ):
             continue
         words = None
-        if word_timestamps and segment.words:
+        if segment_words:
             words = [
                 {
                     "start": word.start + time_shift,
                     "end": word.end + time_shift,
                     "word": word.word,
-                    "probability": word.probability,
+                    **({"probability": word.probability} if word.probability is not None else {}),
                 }
-                for word in segment.words
+                for word in segment_words
             ]
-        collected.append(
-            {"start": start, "end": end, "text": segment.text, "words": words}
-        )
+        collected.append({"start": start, "end": end, "text": text, "words": words})
         current = min(0.98, max(0.02, end / total))
         if current - last_update >= 0.015:
             storage.update_job(job_id, progress=current)
@@ -637,7 +657,13 @@ def transcribe_job(job_id: str) -> None:
 
     try:
         cancellation.check(job_id)
-        source_path = Path(job["stored_path"])
+        recording = Path(job["stored_path"])
+        recording_identity = storage.recording_identity(recording)
+        submitted_identity = options.get("_recording_identity")
+        if (submitted_identity and options.get("integration_source") == "webinar_analyzer"
+                and not options.get("_rerun_mode") and submitted_identity != recording_identity):
+            raise RuntimeError("Исходный файл изменился после постановки в очередь")
+        source_path = recording
         trim_offset = _trim_offset(options)
         audio_stream_index = options.get("audio_stream_index")
         if audio_stream_index is not None:
@@ -669,9 +695,11 @@ def transcribe_job(job_id: str) -> None:
             trim_offset = 0.0
 
         cancellation.check(job_id)
-        full_accuracy = options.get("model") == "large-v3" and options["quality"] == "accurate"
+        selected_model = options.get("model", "studio")
+        using_gigaam = selected_model in gigaam.CHECKPOINTS
+        full_accuracy = selected_model == "large-v3" and options["quality"] == "accurate"
         beam_size = 10 if full_accuracy else (1 if options["quality"] == "fast" else 5)
-        model_selector = "large-v3" if options.get("model") == "large-v3" else language
+        model_selector = "large-v3" if selected_model == "large-v3" else language
         # Храним метки слов всегда: пользователь может менять детализацию
         # просмотра и экспорта без повторного распознавания.
         word_timestamps = True
@@ -712,38 +740,76 @@ def transcribe_job(job_id: str) -> None:
             decode_options["hotwords"] = punctuation_prompt(language)
 
         clip_duration = _clip_duration(source_path, options)
-        windows = longform.plan(clip_duration)
+        windows = (
+            longform.plan(clip_duration, window_seconds=gigaam.WINDOW_SECONDS)
+            if using_gigaam else longform.plan(clip_duration)
+        )
         # Извлечённый WAV создаётся заново при повторе и получает новый mtime.
         # Отпечаток исходника вместе с дорожкой/обрезкой сохраняет готовые окна.
         signature = longform.signature(Path(job["stored_path"]), options)
         items: list[dict[str, Any]] = []
-        device = "cpu"
-        detected_language = forced_language or "unknown"
-        language_probability = 1.0
+        device = None if using_gigaam else "cpu"
+        detected_language = "unknown" if using_gigaam else (forced_language or "unknown")
+        language_probability = None if using_gigaam else 1.0
 
-        if not windows:
-            # Файл короткий — прежний путь, одним проходом, без лишних вызовов
-            # ffmpeg и без чекпоинтов: памяти на такой файл хватает с запасом.
-            with gpu_turns.batch():
+        def recognize(
+            path: Path, time_shift: float = 0.0, window_start: float = 0.0,
+            window_end: float | None = None,
+        ) -> list[dict[str, Any]]:
+            nonlocal clip_duration, detected_language, language_probability, device
+            use_gpu_slot = not using_gigaam or (
+                runtime.preferred_device() != "cpu" and gigaam.python_runtime("cuda") is not None
+            )
+            slot = (
+                gpu_turns.batch(cancel_check=lambda: cancellation.check(job_id))
+                if use_gpu_slot else nullcontext()
+            )
+            with slot:
+                if using_gigaam:
+                    if use_gpu_slot:
+                        release_models()
+                    generator, device = gigaam.transcribe(
+                        selected_model, path, job_id, threads=cpu_threads(),
+                    )
+                    return _collect_segments(
+                        generator, job_id, clip_duration, time_shift, window_start, word_timestamps,
+                        word_window_end=window_end,
+                    )
+
                 model, device = _load_model(model_selector)
                 if isinstance(model, remote_client.RemoteModel) and not full_accuracy:
-                    model.progress = lambda value: storage.update_job(job_id, progress=0.02 + 0.95 * value)
+                    if window_end is None:
+                        model.progress = lambda value: storage.update_job(job_id, progress=0.02 + 0.95 * value)
+                    else:
+                        model.progress = lambda value: storage.update_job(
+                            job_id, progress=min(0.98, max(0.02, (
+                                time_shift + value * (window_end - time_shift)
+                            ) / clip_duration)))
                 if full_accuracy:
-                    generator, info = speech_profile.transcribe(model, source_path, decode_options, job_id)
+                    generator, info = speech_profile.transcribe(model, path, decode_options, job_id)
                 else:
-                    generator, info = model.transcribe(str(source_path), **decode_options)
-                detected_language = info.language
-                language_probability = info.language_probability
-                clip_duration = max(float(info.duration), clip_duration, 0.001)
-                items = _collect_segments(
-                    generator, job_id, clip_duration, 0.0, 0.0, word_timestamps
+                    generator, info = model.transcribe(str(path), **decode_options)
+                if window_start <= 0:
+                    detected_language = info.language
+                    language_probability = info.language_probability
+                if window_end is None:
+                    clip_duration = max(float(info.duration), clip_duration, 0.001)
+                segments = _collect_segments(
+                    generator, job_id, clip_duration, time_shift, window_start, word_timestamps,
                 )
                 device = getattr(model, "remote_device", device)
+                return segments
+
+        if not windows:
+            items = recognize(source_path)
         else:
             # Длинный файл: окна по очереди. Пик памяти держится на уровне одного
             # окна, а после каждого окна результат уходит на диск, поэтому сбой
             # питания стоит не больше одного окна работы.
-            done_until, items = longform.load(job, signature)
+            checkpoint: dict[str, Any] = {}
+            done_until, items = longform.load(job, signature, metadata=checkpoint)
+            if using_gigaam:
+                device = checkpoint.get("device")
             if done_until > 0:
                 storage.update_job(
                     job_id,
@@ -755,6 +821,7 @@ def transcribe_job(job_id: str) -> None:
                     continue
                 cancellation.check(job_id)
                 lead = min(longform.WINDOW_OVERLAP, window_start)
+                trail = min(longform.WINDOW_OVERLAP, clip_duration - window_end) if using_gigaam else 0
                 window_path = storage.processing_temp_dir() / (
                     f"{job_id}-w{int(window_start)}.wav"
                 )
@@ -767,47 +834,27 @@ def transcribe_job(job_id: str) -> None:
                         window_path,
                         job_id,
                         start_seconds=window_start - lead,
-                        end_seconds=window_end,
+                        end_seconds=window_end + trail,
                     )
-                    with gpu_turns.batch():
-                        model, device = _load_model(model_selector)
-                        if isinstance(model, remote_client.RemoteModel) and not full_accuracy:
-                            model.progress = lambda value: storage.update_job(
-                                job_id, progress=min(0.98, max(0.02, (
-                                    window_start - lead + value * (window_end - window_start + lead)
-                                ) / clip_duration)))
-                        if full_accuracy:
-                            generator, info = speech_profile.transcribe(model, window_path, decode_options, job_id)
-                        else:
-                            generator, info = model.transcribe(str(window_path), **decode_options)
-                        if window_start <= 0:
-                            detected_language = info.language
-                            language_probability = info.language_probability
-                        items += _collect_segments(
-                            generator,
-                            job_id,
-                            clip_duration,
-                            window_start - lead,
-                            window_start,
-                            word_timestamps,
-                        )
-                        device = getattr(model, "remote_device", device)
+                    items += recognize(window_path, window_start - lead, window_start, window_end)
                 finally:
                     window_path.unlink(missing_ok=True)
-                longform.save(job, signature, window_end, items)
+                longform.save(job, signature, window_end, items, device=device if using_gigaam else None)
 
         cancellation.check(job_id)
         items = _shift_segments(items, trim_offset)
         # Мусор снимается до разметки спикеров: иначе Pyannote тратит время на
         # фразы, которых в записи не было, и они получают своего «спикера».
-        items, dropped = hallucinations.clean_segments(
-            items, prompt=decode_options.get("hotwords", ""),
-            is_silent=lambda segment: media.is_digital_silence(
-                source_path, float(segment.get("start") or 0)-trim_offset,
-                float(segment.get("end") or 0)-trim_offset,
-                options.get("audio_stream_index") if source_path != prepared_path else None,
-            ),
-        )
+        dropped = []
+        if not using_gigaam:
+            items, dropped = hallucinations.clean_segments(
+                items, prompt=decode_options.get("hotwords", ""),
+                is_silent=lambda segment: media.is_digital_silence(
+                    source_path, float(segment.get("start") or 0)-trim_offset,
+                    float(segment.get("end") or 0)-trim_offset,
+                    options.get("audio_stream_index") if source_path != prepared_path else None,
+                ),
+            )
         if full_accuracy and detected_language == "ru" and options["formatting"] == "formatted":
             storage.update_job(job_id, progress=0.98)
             items = punctuation.restore(items, job_id)
@@ -836,12 +883,16 @@ def transcribe_job(job_id: str) -> None:
             "duration": clip_duration,
             "device": device,
             "transcription_profile": longform.profile(options),
-            "model": options.get("model", "studio"),
-            "beam_size": beam_size,
+            "model": selected_model,
+            "beam_size": None if using_gigaam else beam_size,
             "punctuation_model": punctuation.MODEL_REPO if full_accuracy and detected_language == "ru" and options["formatting"] == "formatted" else None,
             "removed_hallucinations": dropped,
         }
-        clean_options = _clean_rerun_options(options)
+        if storage.recording_identity(recording) != recording_identity:
+            raise RuntimeError("Исходный файл изменился во время распознавания")
+        clean_options = {**_clean_rerun_options(options), "_recording_identity": recording_identity}
+        if using_gigaam:
+            clean_options["language"] = "auto"
         output_job = {**job, "options": clean_options}
         _write_outputs(output_job, items, metadata, reset_speaker_aliases=bool(options.get("_rerun_mode")),
                        started=started)
@@ -909,7 +960,10 @@ def diarize_existing_job(job_id: str) -> None:
             raise RuntimeError("В транскрибации нет фрагментов")
         # Разметка спикеров по старому результату — заодно и повод вычистить
         # мусор, записанный до появления фильтра.
-        segments, dropped = hallucinations.clean_segments(segments)
+        selected_model = payload.get("model") or options.get("model", "studio")
+        dropped = []
+        if selected_model not in gigaam.CHECKPOINTS:
+            segments, dropped = hallucinations.clean_segments(segments)
 
         source_path = Path(job["stored_path"])
         trim_offset = _trim_offset(options)
@@ -957,13 +1011,15 @@ def diarize_existing_job(job_id: str) -> None:
             "language": payload.get("language") or job.get(
                 "detected_language"
             ) or "unknown",
-            "language_probability": payload.get(
-                "language_probability"
-            ) or 0,
+            "language_probability": payload.get("language_probability", 0),
             "duration": payload.get("duration_seconds")
             or job.get("duration_seconds")
             or 0,
+            "device": payload.get("device") or job.get("device"),
             "transcription_profile": payload.get("transcription_profile"),
+            "model": selected_model,
+            "beam_size": payload.get("beam_size"),
+            "punctuation_model": payload.get("punctuation_model"),
             "removed_hallucinations": (
                 (payload.get("removed_hallucinations") or []) + dropped
             ),

@@ -1,9 +1,16 @@
 "use client";
 
 import RemoteComputeSettings from "./RemoteComputeSettings";
+import {
+  isGigaAM,
+  TranscriptionModelSelect,
+  transcriptionModelLabels,
+  type TranscriptionModel,
+} from "./TranscriptionModelSelect";
 import PromptTools from "./PromptTools";
 import PromptSettings from "./PromptSettings";
 import MaterialsResults from "./MaterialsResults";
+import { downloadArtifact } from "./MaterialPanels";
 import Hint from "./Hint";
 import { InlineEdits } from "./inline-edits";
 import { insertDictationText } from "./dictation-text";
@@ -54,6 +61,7 @@ function pageSizeCount(value: PageSize) {
 type Settings = {
   materials_include_transcript: "on" | "off";
   materials_transcript_format: "txt" | "docx";
+  default_transcription_model: TranscriptionModel;
   default_language: "ru" | "en" | "auto";
   default_quality: "fast" | "accurate";
   default_timestamps: "none" | "segments" | "words";
@@ -153,6 +161,7 @@ type ProjectCounts = {
 };
 
 type JobOptions = {
+  model?: TranscriptionModel;
   language: Settings["default_language"];
   quality: Settings["default_quality"];
   timestamps: Settings["default_timestamps"];
@@ -470,6 +479,7 @@ type RecordingStopMode = "save" | "discard" | "confirm";
 const initialSettings: Settings = {
   materials_include_transcript: "on",
   materials_transcript_format: "txt",
+  default_transcription_model: "studio",
   default_language: "ru",
   default_quality: "accurate",
   default_timestamps: "segments",
@@ -1456,6 +1466,7 @@ export default function Home() {
   const [online, setOnline] = useState<boolean | null>(null);
   const [shuttingDown, setShuttingDown] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
+  const [transcriptionModel, setTranscriptionModel] = useState<TranscriptionModel>("studio");
   const [language, setLanguage] = useState<JobOptions["language"]>("ru");
   const [quality, setQuality] = useState<JobOptions["quality"]>("accurate");
   const [timestamps, setTimestamps] =
@@ -1488,6 +1499,7 @@ export default function Home() {
   const [urlProjectName, setUrlProjectName] = useState("");
   const [urlFolderId, setUrlFolderId] = useState("");
   const [urlQuality, setUrlQuality] = useState("auto");
+  const [urlTranscriptionModel, setUrlTranscriptionModel] = useState<TranscriptionModel>("studio");
   const [urlLanguage, setUrlLanguage] =
     useState<JobOptions["language"]>("ru");
   const [urlRecognitionQuality, setUrlRecognitionQuality] =
@@ -1502,6 +1514,7 @@ export default function Home() {
   const [urlDownloads, setUrlDownloads] = useState<UrlDownload[]>([]);
   const [activeUrlDownloadId, setActiveUrlDownloadId] = useState("");
   const [rerunJobId, setRerunJobId] = useState("");
+  const [rerunModel, setRerunModel] = useState<TranscriptionModel>("studio");
   const [rerunLanguage, setRerunLanguage] =
     useState<JobOptions["language"]>("ru");
   const [rerunQuality, setRerunQuality] =
@@ -1829,6 +1842,7 @@ export default function Home() {
       const shouldApplySavedViewDefaults =
         !viewDefaultsApplied.current || settingsReconnectRefreshNeeded.current;
       if (shouldApplySavedDefaults) {
+        setTranscriptionModel(nextSettings.default_transcription_model ?? "studio");
         setLanguage(nextSettings.default_language);
         setQuality(nextSettings.default_quality);
         setTimestamps(nextSettings.default_timestamps);
@@ -1961,6 +1975,8 @@ export default function Home() {
           (option) => option.quality === urlQuality,
         )?.filesize_bytes;
   const rerunJob = jobs.find((job) => job.id === rerunJobId);
+  const transcriptionModelUnavailable = (model: TranscriptionModel) =>
+    isGigaAM(model) && components?.items.find((item) => item.key === model)?.present === false;
   const rediarizeJob = jobs.find((job) => job.id === rediarizeJobId);
   const selectedSpeakerKeyList = useMemo(
     () => Array.from(selectedSpeakerKeys).sort(),
@@ -3012,6 +3028,7 @@ export default function Home() {
       setUrlMetadata(null);
       setUrlProjectName(targetProject?.name || "");
       setUrlQuality("auto");
+      setUrlTranscriptionModel(settings.default_transcription_model ?? "studio");
       setUrlLanguage(settings.default_language);
       setUrlRecognitionQuality(settings.default_quality);
       setUrlDiarizationEngine(settings.diarization_engine);
@@ -3080,6 +3097,7 @@ export default function Home() {
             ? null
             : urlProjectName.trim() || urlMetadata.title,
           folder_id: urlTargetProjectId ? null : urlFolderId || null,
+          transcription_model: urlTranscriptionModel,
           transcription_language: urlLanguage,
           transcription_quality: urlRecognitionQuality,
           transcription_diarization: urlDiarization,
@@ -3445,6 +3463,7 @@ export default function Home() {
               trim_end_seconds: trim ? Math.round(trim.end * 1000) / 1000 : null,
             };
           }),
+          model: transcriptionModel,
           language,
           quality,
           timestamps,
@@ -3491,6 +3510,7 @@ export default function Home() {
     key: K,
     value: Settings[K],
   ) {
+    if (key === "default_transcription_model") setTranscriptionModel(value as TranscriptionModel);
     if (key === "default_language") setLanguage(value as JobOptions["language"]);
     if (key === "default_quality") setQuality(value as JobOptions["quality"]);
     if (key === "default_timestamps") {
@@ -3691,6 +3711,18 @@ export default function Home() {
     if (!response.ok) setNotice(await errorMessage(response));
   }
 
+  async function accessStagedMedia(id: string, action: "open" | "reveal") {
+    try {
+      const response = await fetch(`${API}/media/${id}/file/${action}`, {
+        method: "POST",
+        headers: { "X-Whisper-Local": "media" },
+      });
+      if (!response.ok) throw new Error(await errorMessage(response));
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Не удалось открыть файл");
+    }
+  }
+
   async function revealSource(jobId: string) {
     const response = await fetch(`${API}/jobs/${jobId}/reveal-source`, {
       method: "POST",
@@ -3782,8 +3814,8 @@ export default function Home() {
   }
 
   function openJobRerun(job: Job) {
-    if (job.options.quality !== "fast") return;
     setRerunJobId(job.id);
+    setRerunModel(job.options.model ?? "studio");
     setRerunLanguage(job.options.language);
     setRerunQuality("accurate");
     setRerunDiarization(Boolean(job.options.diarization));
@@ -3829,6 +3861,7 @@ export default function Home() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        model: rerunModel,
         language: rerunLanguage,
         quality: rerunQuality,
         diarization: rerunDiarization,
@@ -3842,7 +3875,7 @@ export default function Home() {
     }
     setRerunJobId("");
     setRerunStarting(false);
-    setNotice("Точное распознавание поставлено в общую очередь");
+    setNotice("Повторное распознавание поставлено в общую очередь");
     await refresh();
   }
 
@@ -4126,10 +4159,21 @@ export default function Home() {
     const query = new URLSearchParams({
       timestamps: viewTimestamps,
       formatting: viewFormatting,
-      speakers: "on",
+      speakers: viewSpeakers,
     });
     if (selectedOnly && speakerFilterValue) query.set("speaker_keys", speakerFilterValue);
     return query.toString();
+  }
+
+  async function downloadForWebinarAnalyzer(job: Job) {
+    try {
+      await downloadArtifact(
+        `${API}/jobs/${encodeURIComponent(job.id)}/download/webinar-analyzer`,
+        `${job.original_name.replace(/\.[^.]+$/, "")}.srt`,
+      );
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Не удалось скачать SRT");
+    }
   }
 
   function toggleSpeaker(key: string) {
@@ -4488,8 +4532,7 @@ export default function Home() {
             <i />
           </span>
           <span>
-            <strong>Whisper</strong>
-            <small>локальная студия</small>
+            <strong>Студия распознавания речи</strong>
           </span>
         </button>
 
@@ -4691,7 +4734,7 @@ export default function Home() {
           <div className="worker-down" role="alert">
             <strong>Обработчик очереди остановился.</strong> Сервис пытается
             поднять его сам. Если через минуту ничего не сдвинулось,
-            перезапустите Whisper и посмотрите <code>logs\backend.err.log</code>.
+            перезапустите студию и посмотрите <code>logs\backend.err.log</code>.
           </div>
         )}
         <div className="queue-bar">
@@ -5217,6 +5260,15 @@ export default function Home() {
                       </a>
                       ))}
                   </div>
+                  {projectJobs.length === 1 && projectJobs[0].status === "completed" && (
+                    <button
+                      type="button"
+                      className="secondary-button webinar-export-button"
+                      onClick={() => void downloadForWebinarAnalyzer(projectJobs[0])}
+                    >
+                      Скачать для Webinar Analyzer (SRT)
+                    </button>
+                  )}
                 </div>
               </section>
             )}
@@ -5695,6 +5747,22 @@ export default function Home() {
                                 ? "Оригинал останется на своём месте"
                                 : "Локальная управляемая копия"}
                             </small>
+                            <div className="staged-media-actions">
+                              <button
+                                className="secondary-button"
+                                type="button"
+                                onClick={() => accessStagedMedia(item.id, "open")}
+                              >
+                                Открыть файл
+                              </button>
+                              <button
+                                className="secondary-button"
+                                type="button"
+                                onClick={() => accessStagedMedia(item.id, "reveal")}
+                              >
+                                Показать в папке
+                              </button>
+                            </div>
                           </div>
                           <div className="track-picker">
                             <label>
@@ -5811,7 +5879,8 @@ export default function Home() {
                       <label>
                         <span>Язык</span>
                         <select
-                          value={language}
+                          value={isGigaAM(transcriptionModel) ? "auto" : language}
+                          disabled={isGigaAM(transcriptionModel)}
                           onChange={(event) =>
                             setLanguage(
                               event.target.value as JobOptions["language"],
@@ -5820,22 +5889,30 @@ export default function Home() {
                         >
                           <option value="ru">Русский</option>
                           <option value="en">Английский</option>
-                          <option value="auto">Авто</option>
+                          <option value="auto">{isGigaAM(transcriptionModel) ? "Авто · русский и английский" : "Авто"}</option>
                         </select>
                       </label>
                       <label>
+                        <span>Модель</span>
+                        <TranscriptionModelSelect
+                          value={transcriptionModel}
+                          onChange={setTranscriptionModel}
+                          unavailable={transcriptionModelUnavailable}
+                        />
+                      </label>
+                      <label>
                         <span>Режим</span>
-                        <select
-                          value={quality}
-                          onChange={(event) =>
-                            setQuality(
-                              event.target.value as JobOptions["quality"],
-                            )
-                          }
-                        >
-                          <option value="accurate">Точно</option>
-                          <option value="fast">Быстро</option>
-                        </select>
+                        {isGigaAM(transcriptionModel) ? (
+                          <div className="locked-field">Профиль модели</div>
+                        ) : (
+                          <select
+                            value={quality}
+                            onChange={(event) => setQuality(event.target.value as JobOptions["quality"])}
+                          >
+                            <option value="accurate">Точно</option>
+                            <option value="fast">Быстро</option>
+                          </select>
+                        )}
                       </label>
                       <label>
                         <span>Таймкоды</span>
@@ -5907,8 +5984,7 @@ export default function Home() {
               </div>
               {projectJobs.length === 0 ? (
                 <div className="compact-empty">
-                  После добавления файлы появятся здесь и автоматически пойдут
-                  в общую очередь.
+                  Файлы и ход обработки появятся здесь после отправки в общую очередь.
                 </div>
               ) : (
                 <div className="job-list">
@@ -5928,9 +6004,9 @@ export default function Home() {
                               <h3>{job.original_name}</h3>
                               <p>
                                 {languageLabels[job.options.language]} ·{" "}
-                                {job.options.quality === "fast"
-                                  ? "быстро"
-                                  : "точно"}
+                                {transcriptionModelLabels[job.options.model ?? "studio"]}
+                                {!isGigaAM(job.options.model) &&
+                                  (job.options.quality === "fast" ? " · быстро" : " · точно")}
                                 {job.options.diarization
                                   ? ` · спикеры: ${diarizationEngineLabels[job.options.diarization_engine || "pyannote"]}`
                                   : " · без спикеров"}{" "}
@@ -5952,7 +6028,7 @@ export default function Home() {
                                   : job.options._rerun_mode === "transcribe" &&
                                       (job.status === "queued" ||
                                         job.status === "processing")
-                                    ? "Точное распознавание"
+                                    ? "Повторное распознавание"
                                     : statusLabels[job.status]}
                               {job.status === "queued" &&
                                 job.queue_position &&
@@ -6120,6 +6196,14 @@ export default function Home() {
                                 )}
                               </div>
                               <div className="result-actions">
+                                {projectJobs.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void downloadForWebinarAnalyzer(job)}
+                                  >
+                                    Скачать для Webinar Analyzer (SRT)
+                                  </button>
+                                )}
                                 {anyEngineReady(diarizationStatus) && (
                                   <button
                                     type="button"
@@ -6132,15 +6216,15 @@ export default function Home() {
                                       : "Разметить спикеров"}
                                   </button>
                                 )}
-                                {job.options.quality === "fast" && (
-                                  <button
-                                    type="button"
-                                    title="Перераспознать этот файл в точном режиме"
-                                    onClick={() => openJobRerun(job)}
-                                  >
-                                    ↻ Распознать точнее
-                                  </button>
-                                )}
+                                <button
+                                  type="button"
+                                  title="Повторить распознавание с выбранной моделью"
+                                  onClick={() => openJobRerun(job)}
+                                >
+                                  ↻ {job.options.quality === "fast" && !isGigaAM(job.options.model)
+                                    ? "Распознать точнее"
+                                    : "Распознать заново"}
+                                </button>
                               </div>
                             </div>
                           )}
@@ -6771,26 +6855,42 @@ export default function Home() {
                     </h2>
                   </div>
                 </div>
+                <div className="setting-row recognition-model-setting">
+                  <div>
+                    <strong>Модель распознавания</strong>
+                    <small>CTC быстрее в нашем тесте. RNN-T немного точнее на русских тестах Сбера.</small>
+                    <small>GigaAM работает локально и сохраняет таймкоды слов.</small>
+                  </div>
+                  <TranscriptionModelSelect
+                    value={settings.default_transcription_model ?? "studio"}
+                    onChange={(model) => void saveSetting("default_transcription_model", model)}
+                    unavailable={transcriptionModelUnavailable}
+                  />
+                </div>
                 <div className="setting-row">
                   <div>
                     <strong>
                       Язык <Hint text="Ручной выбор ускоряет обработку." />
                     </strong>
                   </div>
-                  <div className="choice">
-                    {(["ru", "en", "auto"] as const).map((value) => (
-                      <button
-                        type="button"
-                        key={value}
-                        className={
-                          settings.default_language === value ? "active" : ""
-                        }
-                        onClick={() => saveSetting("default_language", value)}
-                      >
-                        {languageLabels[value]}
-                      </button>
-                    ))}
-                  </div>
+                  {isGigaAM(settings.default_transcription_model) ? (
+                    <small>Автоматически · русский и английский</small>
+                  ) : (
+                    <div className="choice">
+                      {(["ru", "en", "auto"] as const).map((value) => (
+                        <button
+                          type="button"
+                          key={value}
+                          className={
+                            settings.default_language === value ? "active" : ""
+                          }
+                          onClick={() => saveSetting("default_language", value)}
+                        >
+                          {languageLabels[value]}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <div className="setting-row">
                   <div>
@@ -6798,20 +6898,24 @@ export default function Home() {
                       Режим <Hint text="«Точно» используется для основного качества." />
                     </strong>
                   </div>
-                  <div className="choice">
-                    {(["accurate", "fast"] as const).map((value) => (
-                      <button
-                        type="button"
-                        key={value}
-                        className={
-                          settings.default_quality === value ? "active" : ""
-                        }
-                        onClick={() => saveSetting("default_quality", value)}
-                      >
-                        {value === "accurate" ? "Точно" : "Быстро"}
-                      </button>
-                    ))}
-                  </div>
+                  {isGigaAM(settings.default_transcription_model) ? (
+                    <small>GigaAM использует профиль выбранной модели</small>
+                  ) : (
+                    <div className="choice">
+                      {(["accurate", "fast"] as const).map((value) => (
+                        <button
+                          type="button"
+                          key={value}
+                          className={
+                            settings.default_quality === value ? "active" : ""
+                          }
+                          onClick={() => saveSetting("default_quality", value)}
+                        >
+                          {value === "accurate" ? "Точно" : "Быстро"}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <div className="setting-row">
                   <div>
@@ -7073,7 +7177,7 @@ export default function Home() {
                 <div className="setting-row">
                   <div>
                     <strong>
-                      Сохранять извлечённое аудио <Hint text="Whisper распознаёт не видео, а извлечённую из него аудиодорожку. Час записи в этом виде весит около 115 МБ против нескольких гигабайт видео. Если сохранять — дорожка остаётся в папке проекта и её путь виден в карточке файла; если нет — удаляется сразу после распознавания, как раньше." />
+                      Сохранять извлечённое аудио <Hint text="Распознавание идёт по извлечённой из видео аудиодорожке. Час записи в этом виде весит около 115 МБ против нескольких гигабайт видео. Если сохранять — дорожка остаётся в папке проекта и её путь виден в карточке файла; если нет — удаляется сразу после распознавания, как раньше." />
                     </strong>
                   </div>
                   <div className="choice">
@@ -7436,7 +7540,7 @@ export default function Home() {
                   <span>06</span>
                   <div>
                     <h2>
-                      Подключённые сервисы <Hint text="Другие программы на этом компьютере, которые используют этот Whisper как транскрибатор. Каждая получает свою папку в списке проектов, а её проекты помечены в общей ленте — чтобы не путать их со своими. Сервис опознаётся по заголовку запроса." />
+                      Подключённые сервисы <Hint text="Другие программы на этом компьютере, которые отправляют записи в студию. Каждая получает свою папку в списке проектов, а её проекты помечены в общей ленте — чтобы не путать их со своими. Сервис опознаётся по заголовку запроса." />
                     </h2>
                   </div>
                   <span className="card-badge">
@@ -7475,7 +7579,7 @@ export default function Home() {
                 <div className="setting-row">
                   <div>
                     <strong>
-                      Телеграм-бот при запуске <Hint text="Бот принимает голосовые, файлы и ссылки в Телеграме и присылает расшифровку обратно. Выключение не стирает токен и не отзывает бота: он просто не поднимается вместе с сервисом, пока не понадобится снова. Настройка применяется при следующем запуске Whisper." />
+                      Телеграм-бот при запуске <Hint text="Бот принимает голосовые, файлы и ссылки в Телеграме и присылает расшифровку обратно. Выключение не стирает токен и не отзывает бота: он просто не поднимается вместе с сервисом, пока не понадобится снова. Настройка применяется при следующем запуске студии." />
                     </strong>
                   </div>
                   <div className="choice">
@@ -8179,7 +8283,8 @@ export default function Home() {
                       <label>
                         <span>Язык</span>
                         <select
-                          value={urlLanguage}
+                          value={isGigaAM(urlTranscriptionModel) ? "auto" : urlLanguage}
+                          disabled={isGigaAM(urlTranscriptionModel)}
                           onChange={(event) =>
                             setUrlLanguage(
                               event.target.value as JobOptions["language"],
@@ -8188,22 +8293,30 @@ export default function Home() {
                         >
                           <option value="ru">Русский</option>
                           <option value="en">Английский</option>
-                          <option value="auto">Авто</option>
+                          <option value="auto">{isGigaAM(urlTranscriptionModel) ? "Авто · русский и английский" : "Авто"}</option>
                         </select>
                       </label>
                       <label>
-                        <span>Распознавание</span>
-                        <select
-                          value={urlRecognitionQuality}
-                          onChange={(event) =>
-                            setUrlRecognitionQuality(
-                              event.target.value as JobOptions["quality"],
-                            )
-                          }
-                        >
-                          <option value="accurate">Точно</option>
-                          <option value="fast">Быстро</option>
-                        </select>
+                        <span>Модель</span>
+                        <TranscriptionModelSelect
+                          value={urlTranscriptionModel}
+                          onChange={setUrlTranscriptionModel}
+                          unavailable={transcriptionModelUnavailable}
+                        />
+                      </label>
+                      <label>
+                        <span>Режим</span>
+                        {isGigaAM(urlTranscriptionModel) ? (
+                          <div className="locked-field">Профиль модели</div>
+                        ) : (
+                          <select
+                            value={urlRecognitionQuality}
+                            onChange={(event) => setUrlRecognitionQuality(event.target.value as JobOptions["quality"])}
+                          >
+                            <option value="accurate">Точно</option>
+                            <option value="fast">Быстро</option>
+                          </select>
+                        )}
                       </label>
                       <label>
                         <span>Спикеры</span>
@@ -8367,7 +8480,7 @@ export default function Home() {
         </div>
       )}
 
-      {rerunJob && rerunJob.options.quality === "fast" && (
+      {rerunJob && (
         <div
           className="modal-backdrop"
           role="presentation"
@@ -8388,13 +8501,14 @@ export default function Home() {
               ×
             </button>
             <div className="modal-symbol">↻</div>
-            <h2>Распознать точнее</h2>
+            <h2>Распознать заново</h2>
             <p className="rerun-source">{rerunJob.original_name}</p>
             <div className="rerun-fields">
               <label>
                 <span>Язык</span>
                 <select
-                  value={rerunLanguage}
+                  value={isGigaAM(rerunModel) ? "auto" : rerunLanguage}
+                  disabled={isGigaAM(rerunModel)}
                   onChange={(event) =>
                     setRerunLanguage(
                       event.target.value as JobOptions["language"],
@@ -8403,12 +8517,30 @@ export default function Home() {
                 >
                   <option value="ru">Русский</option>
                   <option value="en">Английский</option>
-                  <option value="auto">Авто</option>
+                  <option value="auto">{isGigaAM(rerunModel) ? "Авто · русский и английский" : "Авто"}</option>
                 </select>
               </label>
               <label>
+                <span>Модель</span>
+                <TranscriptionModelSelect
+                  value={rerunModel}
+                  onChange={setRerunModel}
+                  unavailable={transcriptionModelUnavailable}
+                />
+              </label>
+              <label>
                 <span>Режим</span>
-                <div className="locked-field">Точно</div>
+                {isGigaAM(rerunModel) ? (
+                  <div className="locked-field">Профиль модели</div>
+                ) : (
+                  <select
+                    value={rerunQuality}
+                    onChange={(event) => setRerunQuality(event.target.value as JobOptions["quality"])}
+                  >
+                    <option value="accurate">Точно</option>
+                    <option value="fast">Быстро</option>
+                  </select>
+                )}
               </label>
               <label>
                 <span>Спикеры</span>
@@ -8426,7 +8558,7 @@ export default function Home() {
               </label>
             </div>
             <div className="rerun-note">
-              Результат заменится только после успешного точного распознавания.
+              Результат заменится после успешного распознавания.
               При ошибке останется предыдущая версия.
             </div>
             <div className="modal-actions">
@@ -8435,7 +8567,7 @@ export default function Home() {
                 type="submit"
                 disabled={rerunStarting}
               >
-                {rerunStarting ? "Ставлю в очередь…" : "Запустить точный режим"}
+                {rerunStarting ? "Ставлю в очередь…" : "Поставить в очередь"}
               </button>
             </div>
           </form>
@@ -8496,8 +8628,7 @@ export default function Home() {
               </label>
             </div>
             <div className="rerun-note">
-              Whisper заново не запускается: текст останется прежним, поменяются
-              только метки спикеров. Имена, присвоенные спикерам этого файла,
+              Обновятся метки спикеров, текст сохранится. Имена, присвоенные спикерам этого файла,
               сбросятся — у новой разметки своя нумерация.
             </div>
             <div className="modal-actions">

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import uuid
@@ -316,6 +317,43 @@ def job_text(job: dict[str, Any], timestamps: str, formatting: str) -> str:
     if timestamps == "none":
         text = re.sub(r"(?m)^\s*\[\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\]\s*", "", text)
     return _plain_text(text) if formatting == "plain" else text
+
+
+def webinar_analyzer_srt(job: dict[str, Any]) -> str:
+    """Реплики одной записи на шкале её исходного аудио или видео."""
+    outputs = job["outputs"]
+    source = outputs.get("json")
+    try:
+        if source and Path(source).is_file():
+            payload = json.loads(Path(source).read_text(encoding="utf-8-sig"))
+            blocks: list[str] = []
+            for segment in payload.get("segments") or []:
+                text = " ".join(segment["text"].split())
+                if not text:
+                    continue
+                start, end = float(segment["start"]), float(segment["end"])
+                if not (math.isfinite(start) and math.isfinite(end) and 0 <= start <= end):
+                    raise RuntimeError("В сохранённой расшифровке есть некорректный таймкод")
+                blocks.append(f"{len(blocks) + 1}\n{_clock(start)} --> {_clock(end)}\n{text}")
+            if blocks:
+                return "\n\n".join(blocks) + "\n"
+        elif outputs.get("srt") and Path(outputs["srt"]).is_file():
+            # В старых проектах может быть сохранён только SRT этой записи.
+            text = Path(outputs["srt"]).read_text(encoding="utf-8-sig")
+            clock = r"\d{1,2}:\d{2}:\d{2}(?:[,.]\d{1,3})?"
+            space = r"[^\S\n]*"
+            cues = re.findall(rf"(?m)^{space}({clock}){space}-->{space}({clock}){space}\n{space}\S", text)
+            if cues and all(_srt_milliseconds(start) <= _srt_milliseconds(end) for start, end in cues):
+                return text
+    except (OSError, ValueError, AttributeError, TypeError, KeyError) as exc:
+        raise RuntimeError("Не удалось прочитать сохранённую расшифровку") from exc
+    raise RuntimeError("В расшифровке нет реплик с таймкодами для Webinar Analyzer")
+
+
+def _srt_milliseconds(stamp: str) -> int:
+    whole, _, fraction = stamp.replace(".", ",").partition(",")
+    hours, minutes, seconds = map(int, whole.split(":"))
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000 + int(fraction.ljust(3, "0"))
 
 
 def create_job_text_export(job: dict[str, Any], kind: str,

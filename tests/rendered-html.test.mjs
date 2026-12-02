@@ -17,14 +17,14 @@ async function render() {
 }
 
 
-test("server-renders the local Whisper shell", async () => {
+test("server-renders the speech studio shell", async () => {
   const response = await render();
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
 
   const html = await response.text();
-  assert.match(html, /<title>Локальный Whisper<\/title>/i);
-  assert.match(html, /локальная студия/i);
+  assert.match(html, /<title>Студия распознавания речи<\/title>/i);
+  assert.match(html, /<strong>Студия распознавания речи<\/strong>/i);
   assert.match(html, /Перетащите или нажмите, чтобы добавить файлы/i);
   assert.match(html, /Новый проект/i);
   assert.match(html, /Настройки/i);
@@ -189,6 +189,7 @@ test("keeps URL download, quality and durable controls in the project UI", async
   assert.match(page, /download_quality/);
   assert.match(page, /Примерный размер:/);
   assert.match(page, /transcription_quality/);
+  assert.match(page, /transcription_model: urlTranscriptionModel/);
   assert.match(page, /transcription_diarization/);
   assert.match(page, /diarization_device/);
   assert.match(page, /Установлена локально/);
@@ -196,7 +197,8 @@ test("keeps URL download, quality and durable controls in the project UI", async
   assert.match(page, /Спикеры не были размечены/);
   assert.match(page, /Разметить спикеров/);
   assert.match(page, /Распознать точнее/);
-  assert.doesNotMatch(page, /Распознать заново/);
+  assert.match(page, /Распознать заново/);
+  assert.match(page, /model: rerunModel/);
   assert.match(page, /\/jobs\/\$\{job\.id\}\/diarize/);
   assert.match(page, /\/jobs\/\$\{rerunJob\.id\}\/rerun/);
   assert.match(page, /Ⅱ Пауза/);

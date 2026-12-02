@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +10,63 @@ from unittest.mock import MagicMock, patch
 
 from backend import video_downloader as downloader
 from backend import youtube_access
+
+
+class VideoOutputTests(unittest.TestCase):
+    def test_split_video_prefers_aac_without_losing_opus_fallback(self) -> None:
+        video = {"format_id": "video", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720}
+        aac = {"format_id": "aac", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2"}
+        opus = {"format_id": "opus", "ext": "webm", "vcodec": "none", "acodec": "opus"}
+        original_opus = dict(opus, format_note="original")
+        cases = (
+            ([aac, opus, video], "aac"),
+            ([opus, video], "opus"),
+            ([original_opus, aac, video], "opus"),
+        )
+        with downloader.yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+            select = ydl.build_format_selector(downloader._format_selector("720", "youtube"))
+            for formats, expected in cases:
+                with self.subTest(expected=expected):
+                    selected, = select({
+                        "formats": [dict(item, protocol="https") for item in formats],
+                        "has_merged_format": False,
+                        "incomplete_formats": False,
+                    })
+                    self.assertEqual(selected["format_id"], f"video+{expected}")
+
+    def test_only_the_final_output_can_be_registered(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            final = folder / "sample.mp4"
+            fragment = folder / "sample.f137.mp4"
+            fragment.write_bytes(b"video fragment" * 10)
+            state = {"out_template": str(folder / "sample.%(ext)s"), "filename": str(fragment)}
+            self.assertIsNone(downloader._resolve_final_path(state, {}))
+
+            final.write_bytes(b"merged")
+            info = {"requested_downloads": [{"filepath": str(final)}]}
+            self.assertEqual(downloader._resolve_final_path(state, info), final)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg is required")
+    def test_mp4_with_opus_is_saved_with_aac_and_identical_video(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "sample.mp4"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:r=10:d=1",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                "-c:v", "libx264", "-c:a", "libopus", str(source),
+            ], check=True)
+            video_hash_command = [
+                "ffmpeg", "-v", "error", "-i", str(source), "-map", "0:v:0", "-c", "copy", "-f", "hash", "-",
+            ]
+            before = subprocess.check_output(video_hash_command)
+
+            downloader._ensure_mp4_audio_compatibility(source)
+
+            result = downloader.media.probe_media(source)
+            self.assertEqual(result["video_stream_count"], 1)
+            self.assertEqual([stream["codec"] for stream in result["audio_streams"]], ["aac"])
+            self.assertEqual(subprocess.check_output(video_hash_command), before)
 
 
 class CancelCleanupTests(unittest.TestCase):
@@ -511,7 +570,10 @@ class ZoomProviderTests(unittest.TestCase):
         instance = youtube_dl.return_value.__enter__.return_value
         instance.extract_info.return_value = {"title": "Запись", "formats": []}
 
-        with patch.object(downloader, "preferred_quality", return_value="audio"):
+        with (
+            patch.object(downloader, "preferred_quality", return_value="audio"),
+            patch.object(downloader.zoom_access, "authorize", return_value=None),
+        ):
             downloader.probe_metadata(self.REAL, "test!*code")
 
         options = youtube_dl.call_args[0][0]
@@ -533,7 +595,10 @@ class ZoomProviderTests(unittest.TestCase):
         instance = youtube_dl.return_value.__enter__.return_value
         instance.extract_info.return_value = {"title": "Запись", "formats": []}
 
-        with patch.object(downloader, "preferred_quality", return_value="audio"):
+        with (
+            patch.object(downloader, "preferred_quality", return_value="audio"),
+            patch.object(downloader.zoom_access, "authorize", return_value=None),
+        ):
             downloader.probe_metadata(self.REAL, "первый")
             downloader.probe_metadata(self.REAL, "второй")
 
@@ -672,14 +737,11 @@ class ZoomProviderTests(unittest.TestCase):
 
             self.assertEqual(result.suffix, ".opus")
 
-    def test_auto_quality_counts_as_sound_when_settings_say_so(self) -> None:
+    def test_auto_quality_uses_the_configured_format(self) -> None:
         """Под «Авто» стоит настройка, и по умолчанию она — только звук."""
-        with patch.object(downloader, "preferred_quality", return_value="audio"):
-            self.assertTrue(downloader._audio_only_requested({"quality": "auto"}))
-            self.assertTrue(downloader._audio_only_requested({"quality": "audio"}))
-            self.assertFalse(downloader._audio_only_requested({"quality": "720"}))
-        with patch.object(downloader, "preferred_quality", return_value="1080"):
-            self.assertFalse(downloader._audio_only_requested({"quality": "auto"}))
+        for preference in ("audio", "1080", "max"):
+            with self.subTest(preference=preference), patch.object(downloader, "preferred_quality", return_value=preference):
+                self.assertEqual(downloader._format_selector("auto"), downloader._format_selector(preference))
 
     def test_audio_selector_falls_back_to_best(self) -> None:
         """У Zoom звук только внутри общего MP4 — запрос «только звук» не должен падать."""

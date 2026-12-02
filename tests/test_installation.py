@@ -170,29 +170,68 @@ class NvidiaWheelTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell installer")
 class PowerShellInstallerTests(unittest.TestCase):
+    def prepare_start(self, root, mocks):
+        scripts = root / "scripts"
+        scripts.mkdir()
+        shutil.copy2(ROOT / "scripts/install_helpers.ps1", scripts)
+        launcher = (ROOT / "scripts/start.ps1").read_text(encoding="utf-8-sig")
+        launcher = launcher.replace("$backendStartMutex =", mocks + "\n$backendStartMutex =", 1)
+        launcher = launcher.replace("Local\\WebinarAnalyzerWhisperBackend8765Start", f"Local\\Test-{root.name}")
+        (scripts / "start.ps1").write_text(launcher, encoding="utf-8-sig")
+        python = root / ".venv/Scripts/python.exe"
+        python.parent.mkdir(parents=True)
+        python.touch()
+        return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scripts / "start.ps1"), "-NoBrowser"]
+
+    def test_backend_start_waits_for_slow_health_and_reports_process_exit(self):
+        # Use the script's actual retry loop with a clock and health endpoint
+        # that become ready at the delay observed in the startup logs.
+        mocks = """
+$script:elapsed = 0
+function Get-ServiceProcess($file, $service) { return @{ ProcessId = $PID } }
+function Get-Date { return ([DateTime]::new(2026, 1, 1)).AddSeconds($script:elapsed) }
+function Start-Sleep($Milliseconds) { $script:elapsed += $Milliseconds / 1000 }
+function Invoke-WebRequest($Uri, [switch]$UseBasicParsing, $TimeoutSec) {
+    if ($script:backendFixture) { Write-Host 'Health probed after process exit' }
+    if ($script:elapsed -lt 52) { throw 'Connection refused' }
+    Write-Host "Health ready at $script:elapsed seconds"
+    return @{ StatusCode = 200 }
+}
+"""
+        exited_backend = """
+$info = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/D /C exit 7')
+$info.UseShellExecute = $false
+$info.CreateNoWindow = $true
+$script:backendFixture = [Diagnostics.Process]::Start($info)
+$script:backendFixture.WaitForExit()
+function Get-Process($Id, $ErrorAction) { return $script:backendFixture }
+"""
+        for backend_exits in (False, True):
+            with self.subTest(backend_exits=backend_exits), tempfile.TemporaryDirectory() as folder:
+                command = self.prepare_start(Path(folder), mocks + (exited_backend if backend_exits else ""))
+                result = subprocess.run(command + ["-BackendOnly"], capture_output=True, timeout=20)
+                stderr = result.stderr.decode("utf-8", errors="replace")
+                if backend_exits:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn(b"Health probed after process exit", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, stderr)
+                    self.assertIn(b"Health ready at 52 seconds", result.stdout)
+
     @unittest.skipUnless(shutil.which("node.exe"), "Node required for frontend launch")
     def test_start_from_spaced_folder_and_without_frontend(self):
         with tempfile.TemporaryDirectory(prefix="whisper studio ") as folder:
             root = Path(folder)
             scripts = root / "scripts"
-            scripts.mkdir()
-            shutil.copy2(ROOT / "scripts/install_helpers.ps1", scripts)
-            launcher = (ROOT / "scripts/start.ps1").read_text(encoding="utf-8-sig")
             # Isolate backend discovery and readiness. The frontend argument,
             # executable launch, working directory and output are all real.
             mocks = """
 function Get-ServiceProcess($file, $service) {
     if ($service -eq 'backend') { return @{ ProcessId = $PID } }
 }
-function Wait-ForUrl($url, $seconds) { return $true }
+function Wait-ForUrl($url, $seconds, $process) { return $true }
 """
-            launcher = launcher.replace("$backendStartMutex =", mocks + "\n$backendStartMutex =", 1)
-            launcher = launcher.replace("Local\\WebinarAnalyzerWhisperBackend8765Start", f"Local\\Test-{root.name}")
-            (scripts / "start.ps1").write_text(launcher, encoding="utf-8-sig")
-            python = root / ".venv/Scripts/python.exe"
-            python.parent.mkdir(parents=True)
-            python.touch()
-            command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scripts / "start.ps1"), "-NoBrowser"]
+            command = self.prepare_start(root, mocks)
             subprocess.run(command + ["-BackendOnly"], check=True, capture_output=True)
             (root / "dist/client/assets").mkdir(parents=True)
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)

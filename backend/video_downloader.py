@@ -112,6 +112,10 @@ class DownloadCancelled(Exception):
     pass
 
 
+class DownloadFinalizationError(RuntimeError):
+    pass
+
+
 def configure_completion_handler(
     handler: Callable[[str, Path, dict[str, Any]], str],
 ) -> None:
@@ -646,6 +650,9 @@ def resolve_auto_quality(qualities: list[dict[str, Any]]) -> dict[str, Any] | No
 
 
 def _format_selector(quality: str, provider: str | None = None) -> str:
+    # «Авто» использует качество из настроек пользователя.
+    if quality == "auto":
+        quality = preferred_quality()
     if quality == "audio":
         # У VK отдельный DASH audio иногда короче исходника, а audio-only HLS
         # может собираться с повреждёнными AAC-пакетами. Берём самый лёгкий
@@ -668,19 +675,18 @@ def _format_selector(quality: str, provider: str | None = None) -> str:
             "bestaudio[format_note*=original]/"
             "bestaudio[ext=m4a]/bestaudio/best"
         )
+    # MP4 с Opus воспроизводится без звука в части проигрывателей. Предпочитаем
+    # AAC, сохраняя приоритет оригинального языка над автоматическим дубляжом.
+    video_audio = (
+        "(bestaudio[acodec^=mp4a][format_note*=original]/"
+        "bestaudio[format_note*=original]/bestaudio[acodec^=mp4a]/bestaudio)"
+    )
     if quality.isdigit() and 100 <= int(quality) <= 4320:
         return (
-            f"bestvideo[height<={quality}]+bestaudio/"
+            f"bestvideo[height<={quality}]+{video_audio}/"
             f"best[height<={quality}]/best"
         )
-    # «Авто» — это настройка пользователя, а не жёсткие 1080p, как было раньше.
-    # Именно из-за них качество приходилось понижать руками при каждой загрузке.
-    preference = preferred_quality()
-    if preference == "audio":
-        return _format_selector("audio", provider)
-    if preference.isdigit():
-        return _format_selector(preference, provider)
-    return "bestvideo+bestaudio/best"
+    return f"bestvideo+{video_audio}/best"
 
 
 def start_download(
@@ -892,10 +898,13 @@ def _run(project_id: str) -> None:
             state["filename"] = payload.get("filename")
             _save(project_id, state)
 
+    quality = str(state.get("quality") or "auto")
+    if quality == "auto":
+        quality = preferred_quality()
     options = {
         "outtmpl": state["out_template"],
         "format": _format_selector(
-            str(state.get("quality") or "auto"),
+            quality,
             str(state.get("provider") or ""),
         ),
         "merge_output_format": "mp4",
@@ -944,9 +953,15 @@ def _run(project_id: str) -> None:
             )
             final_path = _resolve_final_path(state, info)
             if not final_path:
-                raise RuntimeError("Файл не найден после загрузки")
-            if _audio_only_requested(state):
+                raise DownloadFinalizationError("Готовый файл не найден после загрузки")
+            if quality == "audio":
                 final_path = _drop_video_track(final_path)
+            else:
+                _ensure_mp4_audio_compatibility(final_path)
+            if state.get("_cancel_requested"):
+                raise DownloadCancelled
+            if state.get("_pause_requested"):
+                raise DownloadPaused
             size = final_path.stat().st_size
             state.update(
                 {
@@ -1045,16 +1060,49 @@ def _run(project_id: str) -> None:
                 time.sleep(0.25)
 
 
-def _audio_only_requested(state: dict[str, Any]) -> bool:
-    """Просили ли только звук.
+def _ensure_mp4_audio_compatibility(source: Path) -> None:
+    """Сохранить видеоряд без перекодирования и привести звук MP4 к AAC."""
+    try:
+        info = media.probe_media(source)
+        if not info["video_stream_count"]:
+            raise RuntimeError("В файле не найдена видеодорожка")
+        if source.suffix.lower() != ".mp4":
+            return
+        audio_options = [
+            option
+            for index, stream in enumerate(info["audio_streams"])
+            if stream["codec"] != "aac"
+            for option in (f"-c:a:{index}", "aac")
+        ]
+        if not audio_options:
+            return
 
-    «Авто» тоже может им оказаться: под ним стоит настройка пользователя, и по
-    умолчанию она как раз «Только звук».
-    """
-    quality = str(state.get("quality") or "auto")
-    if quality == "audio":
-        return True
-    return quality == "auto" and preferred_quality() == "audio"
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("FFmpeg не найден для преобразования звука в AAC")
+        partial = source.with_name(f"{source.stem}.aac.partial.mp4")
+        try:
+            result = subprocess.run(
+                [
+                    ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(source), "-map", "0", "-c", "copy", *audio_options,
+                    str(partial),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr.strip() or "FFmpeg не смог преобразовать звук в AAC")
+            media.probe_media(partial)
+            os.replace(partial, source)
+        finally:
+            partial.unlink(missing_ok=True)
+    except (OSError, RuntimeError) as exc:
+        raise DownloadFinalizationError(f"Не удалось подготовить видео со звуком. {exc}") from exc
 
 
 def _drop_video_track(source: Path) -> Path:
@@ -1131,19 +1179,20 @@ def _resolve_final_path(
         for item in info.get("requested_downloads") or []:
             if isinstance(item, dict) and item.get("filepath"):
                 candidates.append(Path(item["filepath"]))
-        if info.get("_filename"):
-            candidates.append(Path(info["_filename"]))
+        for key in ("filepath", "_filename"):
+            if info.get(key):
+                candidates.append(Path(info[key]))
     if state.get("filename"):
         candidates.append(Path(state["filename"]))
     template = Path(state["out_template"])
     prefix = template.name.replace(".%(ext)s", "")
-    candidates.extend(
-        path
-        for path in _siblings_named(template.parent, prefix)
-        if not path.name.endswith((".part", ".ytdl", ".json"))
-    )
-    existing = [path for path in candidates if path.is_file()]
-    return max(existing, key=lambda path: path.stat().st_size) if existing else None
+    candidates.extend(_siblings_named(template.parent, prefix))
+    return next((
+        path for path in candidates
+        if path.stem == prefix
+        and path.suffix.lower() not in {".part", ".ytdl", ".json"}
+        and path.is_file()
+    ), None)
 
 
 def _finish(
@@ -1195,6 +1244,8 @@ def _cleanup_partial(state: dict[str, Any]) -> None:
 
 
 def _classify_error(exc: Exception) -> str:
+    if isinstance(exc, DownloadFinalizationError):
+        return "permanent"
     text = str(exc).lower()
     transient = (
         "timed out",

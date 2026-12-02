@@ -1,13 +1,61 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fastapi import HTTPException
+
 from backend import app as backend_app
 from backend import diarization, exporter, media, transcriber
+
+
+class WebinarAnalyzerExportTests(unittest.TestCase):
+    def test_uses_phrase_timecodes_of_the_original_recording(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "результат.json"
+            source.write_text(json.dumps({
+                "options": {"trim_start_seconds": 750},
+                "segments": [
+                    {"start": 755.125, "end": 759.25, "text": "Первая фраза!\n\nПродолжение.",
+                     "words": [{"start": 755.125, "end": 755.5, "word": "Первая"}]},
+                    {"start": 760, "end": 761, "text": "   "},
+                    {"start": 770, "end": 771, "text": "Вторая фраза."},
+                ],
+            }, ensure_ascii=False), encoding="utf-8-sig")
+            job = {"status": "completed", "session_id": "project-1", "original_name": "Вебинар.mp4",
+                   "outputs": {"json": str(source)}}
+            with patch.object(backend_app.storage, "get_job", return_value=job):
+                response = backend_app.download("job-1", "webinar-analyzer", "words", "plain")
+
+        self.assertEqual(response.body.decode("utf-8"),
+                         "1\n00:12:35,125 --> 00:12:39,250\nПервая фраза! Продолжение.\n\n"
+                         "2\n00:12:50,000 --> 00:12:51,000\nВторая фраза.\n")
+        self.assertTrue(response.headers["content-disposition"].endswith(".srt"))
+
+    def test_uses_legacy_srt_and_refuses_an_empty_transcript(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "результат.srt"
+            transcript = "1\n00:00:01,000 --> 00:00:03,000\nГотовая фраза.\n"
+            source.write_text(transcript, encoding="utf-8-sig")
+            job = {"status": "completed", "session_id": "project-1", "original_name": "Вебинар.mp4",
+                   "outputs": {"srt": str(source)}}
+            with patch.object(backend_app.storage, "get_job", return_value=job):
+                self.assertEqual(backend_app.download("job-1", "webinar-analyzer").body.decode(), transcript)
+                source.write_text(
+                    transcript + "\n2\n00:00:05.000 --> 00:00:04.000\nОбратный таймкод.\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(HTTPException) as reversed_cue:
+                    backend_app.download("job-1", "webinar-analyzer")
+                self.assertEqual(reversed_cue.exception.status_code, 409)
+                source.write_text("\n", encoding="utf-8")
+                with self.assertRaises(HTTPException) as error:
+                    backend_app.download("job-1", "webinar-analyzer")
+                self.assertEqual(error.exception.status_code, 409)
 
 
 class TrimBoundsTests(unittest.TestCase):

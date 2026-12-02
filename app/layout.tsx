@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Локальный Whisper",
+  title: "Студия распознавания речи",
   description:
     "Локальная расшифровка русских и английских аудио и видеофайлов.",
 };

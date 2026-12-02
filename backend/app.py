@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import itertools
 import logging
@@ -12,8 +13,10 @@ import subprocess
 import threading
 import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 from fastapi import (
     FastAPI,
@@ -29,6 +32,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from . import cancellation
+from .gigaam import TranscriptionModel
 from .project_locks import project_lock
 from .remote_api import router as remote_router
 from .materials_api import router as materials_router, batch_router as materials_batch_router
@@ -37,6 +41,7 @@ from . import (
     components,
     dictation,
     exporter,
+    gigaam,
     integrations,
     idle_models,
     media,
@@ -57,7 +62,7 @@ from .transcriber import (
 DiarizationEngine = Literal["pyannote", "nemotron"]
 
 
-app = FastAPI(title="Локальный Whisper API", version="2.0.0")
+app = FastAPI(title="Студия распознавания речи API", version="2.0.0")
 app.include_router(remote_router)
 app.include_router(materials_router)
 app.include_router(materials_batch_router)
@@ -136,6 +141,7 @@ class FolderPatch(BaseModel):
 class SettingsPatch(BaseModel):
     materials_include_transcript: Literal["on", "off"] | None = None
     materials_transcript_format: Literal["txt", "docx"] | None = None
+    default_transcription_model: TranscriptionModel | None = None
     default_language: Literal["auto", "ru", "en"] | None = None
     default_quality: Literal["fast", "accurate"] | None = None
     default_timestamps: Literal["none", "segments", "words"] | None = None
@@ -221,7 +227,7 @@ class UrlDownloadStart(BaseModel):
     folder_id: str | None = None
     transcription_language: Literal["auto", "ru", "en"] | None = None
     transcription_quality: Literal["fast", "accurate"] | None = None
-    transcription_model: Literal["studio", "large-v3"] = "studio"
+    transcription_model: TranscriptionModel | None = None
     transcription_timestamps: Literal["none", "segments", "words"] | None = None
     transcription_formatting: Literal["formatted", "plain"] | None = None
     transcription_diarization: bool | None = None
@@ -240,7 +246,7 @@ class IntegrationProject(BaseModel):
 class JobRerun(BaseModel):
     language: Literal["auto", "ru", "en"]
     quality: Literal["fast", "accurate"]
-    model: Literal["studio", "large-v3"] | None = None
+    model: TranscriptionModel | None = None
     diarization: bool = False
     diarization_engine: DiarizationEngine | None = None
 
@@ -260,6 +266,7 @@ class MediaQueueItem(BaseModel):
 
 class MediaEnqueue(BaseModel):
     items: list[MediaQueueItem] = Field(min_length=1)
+    model: TranscriptionModel | None = None
     language: Literal["auto", "ru", "en"] = "ru"
     quality: Literal["fast", "accurate"] = "accurate"
     timestamps: Literal["none", "segments", "words"] = "segments"
@@ -282,6 +289,7 @@ class WebinarAnalyzerReferenceJob(BaseModel):
     diarization: bool = False
     diarization_engine: DiarizationEngine | None = None
     audio_stream_index: int | None = None
+    reuse_completed: bool = True
 
 
 class DiarizationActivate(BaseModel):
@@ -864,9 +872,22 @@ def settings() -> dict[str, str]:
     return storage.get_settings()
 
 
+def _transcription_language(model: str | None, language: str) -> str:
+    return "auto" if model in gigaam.CHECKPOINTS else language
+
+
+def _require_transcription_model(model: str | None) -> None:
+    if isinstance(model, str) and model in gigaam.CHECKPOINTS:
+        try:
+            gigaam.require_ready(model)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.patch("/api/settings")
 def edit_settings(payload: SettingsPatch) -> dict[str, str]:
     values = payload.model_dump(exclude_none=True)
+    _require_transcription_model(payload.default_transcription_model)
     try:
         return storage.update_settings(values)
     except ValueError as exc:
@@ -1035,13 +1056,15 @@ def start_url_download(payload: UrlDownloadStart) -> dict:
         if payload.transcribe is not None
         else current_settings["download_transcribe"] == "on"
     )
+    model = payload.transcription_model or current_settings.get("default_transcription_model", "studio")
+    if transcribe:
+        _require_transcription_model(model)
     transcription_options = {
-        "model": payload.transcription_model,
+        "model": model,
         "timestamps": payload.transcription_timestamps,
         "formatting": payload.transcription_formatting,
-        "language": (
-            payload.transcription_language
-            or current_settings["default_language"]
+        "language": _transcription_language(
+            model, payload.transcription_language or current_settings["default_language"],
         ),
         "quality": (
             payload.transcription_quality
@@ -1426,6 +1449,49 @@ def remove_staged_media(media_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+# Keep Windows shell launch limited to audio and video file associations.
+LOCAL_MEDIA_EXTENSIONS = {
+    ".aac", ".ac3", ".aif", ".aiff", ".amr", ".asf", ".avi", ".caf", ".flac",
+    ".flv", ".m2ts", ".m4a", ".m4b", ".m4v", ".mka", ".mkv", ".mov", ".mp2",
+    ".mp3", ".mp4", ".mpeg", ".mpg", ".mts", ".mxf", ".oga", ".ogg", ".ogv",
+    ".opus", ".ts", ".vob", ".wav", ".webm", ".wma", ".wmv", ".3g2", ".3gp",
+}
+
+
+@app.post("/api/media/{media_id}/file/{action}")
+def access_staged_media(
+    media_id: str,
+    action: Literal["open", "reveal"],
+    x_whisper_local: str | None = Header(default=None),
+) -> dict[str, bool]:
+    if x_whisper_local != "media":
+        raise HTTPException(status_code=403, detail="Команда не подтверждена")
+    try:
+        path = _source_path(storage.get_media(media_id))
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    except (KeyError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail="Файл больше не найден") from exc
+
+    try:
+        if action == "reveal":
+            _reveal_in_explorer(path)
+        else:
+            if path.suffix.lower() not in LOCAL_MEDIA_EXTENSIONS:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Для этого формата воспользуйтесь кнопкой «Показать в папке»",
+                )
+            os.startfile(str(path))
+    except OSError as exc:
+        detail = (
+            "Не удалось показать файл в Проводнике"
+            if action == "reveal" else "Windows не смогла открыть файл. Попробуйте показать его в папке"
+        )
+        raise HTTPException(status_code=400, detail=detail) from exc
+    return {"ok": True}
+
+
 @app.get("/api/media/{media_id}/track-preview")
 def staged_media_track_preview(
     media_id: str,
@@ -1591,6 +1657,8 @@ def staged_media_fragment(
 
 @app.post("/api/media/enqueue")
 def enqueue_staged_media(payload: MediaEnqueue) -> list[dict]:
+    model = payload.model or storage.get_settings().get("default_transcription_model", "studio")
+    _require_transcription_model(model)
     engine = _diarization_engine(payload.diarization, payload.diarization_engine)
     validated: list[tuple[dict, MediaQueueItem, dict, tuple[float, float | None]]] = []
     for choice in payload.items:
@@ -1629,7 +1697,7 @@ def enqueue_staged_media(payload: MediaEnqueue) -> list[dict]:
     created = []
     for item, choice, stream, (trim_start, trim_end) in validated:
         options = {
-            "language": payload.language,
+            "language": _transcription_language(model, payload.language),
             "quality": payload.quality,
             "timestamps": payload.timestamps,
             "formatting": payload.formatting,
@@ -1637,6 +1705,8 @@ def enqueue_staged_media(payload: MediaEnqueue) -> list[dict]:
             "audio_track": stream,
             "diarization": payload.diarization,
         }
+        if model != "studio":
+            options["model"] = model
         _with_engine(options, engine)
         if trim_start > 0 or trim_end is not None:
             options["trim_start_seconds"] = round(trim_start, 3)
@@ -2184,13 +2254,80 @@ def webinar_analyzer_jobs(
     return _webinar_integration_jobs()
 
 
+def _usable_webinar_transcript(job: dict) -> bool:
+    if job["status"] != "completed":
+        return False
+    try:
+        exporter.webinar_analyzer_srt(job)
+    except RuntimeError:
+        return False
+    return True
+
+
+def _webinar_recording_digest(path: Path, identity: dict[str, int]) -> bytes:
+    with path.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").digest()
+    if storage.recording_identity(path) != identity:
+        raise OSError("Исходный файл изменился во время проверки")
+    return digest
+
+
+def _find_webinar_transcript(
+    source: Path, identity: dict[str, int], payload: WebinarAnalyzerReferenceJob,
+    selected_stream: int, stream_count: int,
+) -> dict | None:
+    source_digest = None
+    for candidate in storage.completed_recordings(source, identity["size"]):
+        options = json.loads(candidate["options_json"])
+        candidate_stream = options.get("audio_stream_index")
+        if candidate_stream != selected_stream and not (candidate_stream is None and stream_count == 1):
+            continue
+        if options.get("trim_start_seconds") or options.get("trim_end_seconds") is not None:
+            continue
+        language = candidate["detected_language"] or options.get("language")
+        if payload.language != "auto" and language != payload.language:
+            continue
+        if payload.diarization and not options.get("diarization"):
+            continue
+        path = Path(candidate["stored_path"])
+        try:
+            current = storage.recording_identity(path)
+            if current["size"] != identity["size"]:
+                continue
+            if "_recording_identity" in options:
+                if current != options["_recording_identity"]:
+                    continue
+            else:
+                # Старые задания не сохраняли идентификатор входного файла.
+                # Дата создания задания переживает повторную разметку
+                # спикеров и остаётся начальной точкой для проверки пути.
+                queued_at = datetime.fromisoformat(candidate["created_at"]).timestamp() * 1e9
+                if max(current["modified_ns"], current["changed_ns"]) > queued_at:
+                    continue
+            job = storage.get_job(candidate["id"])
+            if job["finished_at"] != candidate["finished_at"] or not _usable_webinar_transcript(job):
+                continue
+            same_file = current == identity and (current["inode"] or path.resolve() == source)
+            if not same_file:
+                if source_digest is None:
+                    source_digest = _webinar_recording_digest(source, identity)
+                if _webinar_recording_digest(path, current) != source_digest:
+                    continue
+            if storage.recording_identity(path) == current:
+                result = storage.get_job(candidate["id"])
+                if result["status"] == "completed" and result["finished_at"] == job["finished_at"]:
+                    return result
+        except (KeyError, OSError, ValueError):
+            continue
+    return None
+
+
 @app.post("/api/integrations/webinar-analyzer/jobs", status_code=202)
 def enqueue_webinar_analyzer_job(
     payload: WebinarAnalyzerReferenceJob,
     x_whisper_integration: str | None = Header(default=None),
 ) -> dict:
     _check_webinar_integration_header(x_whisper_integration)
-    engine = _diarization_engine(payload.diarization, payload.diarization_engine)
 
     source = Path(payload.source_path).expanduser()
     try:
@@ -2200,19 +2337,10 @@ def enqueue_webinar_analyzer_job(
     if not source.is_file():
         raise HTTPException(status_code=400, detail="Источник должен быть файлом")
 
-    # Повтор одного и того же HTTP-запроса не создаёт дубликат в очереди.
-    if payload.request_id:
-        for existing in _webinar_integration_jobs():
-            options = existing.get("options") or {}
-            if (
-                options.get("integration_request_id") == payload.request_id
-                and str(Path(existing.get("stored_path") or "").resolve()) == str(source)
-            ):
-                return existing
-
     try:
+        identity = storage.recording_identity(source)
         metadata = media.probe_media(source)
-    except RuntimeError as exc:
+    except (OSError, RuntimeError) as exc:
         raise HTTPException(
             status_code=400,
             detail=f"Не удалось открыть исходный файл: {exc}",
@@ -2235,6 +2363,48 @@ def enqueue_webinar_analyzer_job(
             detail=f"В файле нет аудиодорожки №{selected_stream}",
         )
 
+    with project_lock(f"webinar-enqueue:{payload.external_project_id}"):
+        return _start_webinar_job(payload, source, identity, selected_stream, track, len(metadata["audio_streams"]))
+
+
+def _start_webinar_job(
+    payload: WebinarAnalyzerReferenceJob, source: Path, identity: dict[str, int],
+    selected_stream: int, track: dict, stream_count: int,
+) -> dict:
+    source_key = os.path.normcase(str(source))
+    if payload.request_id:
+        binding = storage.webinar_reuse(payload.external_project_id, payload.request_id, source_key)
+        if binding is not None:
+            try:
+                previous = storage.get_job(binding["job_id"])
+            except KeyError:
+                previous = None
+            if (previous and previous["finished_at"] == binding["finished_at"]
+                    and json.loads(binding["source_identity"]) == identity
+                    and _usable_webinar_transcript(previous)):
+                _confirm_webinar_source(source, identity)
+                return {**previous, "reused": True}
+            raise HTTPException(status_code=409, detail="Сохранённая расшифровка изменилась. Запустите запрос ещё раз.")
+
+        existing = storage.webinar_request_job(payload.external_project_id, payload.request_id, source)
+        if existing is not None:
+            if existing["options"].get("_recording_identity", identity) != identity:
+                raise HTTPException(status_code=409, detail="Исходный файл заменён. Запустите запрос ещё раз.")
+            _confirm_webinar_source(source, identity)
+            return _with_queue_positions([existing])[0]
+
+    if payload.reuse_completed:
+        reusable = _find_webinar_transcript(source, identity, payload, selected_stream, stream_count)
+        if reusable is not None:
+            _confirm_webinar_source(source, identity)
+            if payload.request_id:
+                storage.remember_webinar_reuse(
+                    payload.external_project_id, payload.request_id, source_key, identity, reusable,
+                )
+            return {**reusable, "reused": True}
+
+    engine = _diarization_engine(payload.diarization, payload.diarization_engine)
+    _confirm_webinar_source(source, identity)
     project = _webinar_integration_session(
         payload.external_project_id, payload.project_name
     )
@@ -2250,6 +2420,7 @@ def enqueue_webinar_analyzer_job(
         "integration_project_id": payload.external_project_id,
         "integration_project_name": payload.project_name,
         "integration_request_id": payload.request_id,
+        "_recording_identity": identity,
     }
     _with_engine(options, engine)
     job = storage.create_job(
@@ -2264,13 +2435,22 @@ def enqueue_webinar_analyzer_job(
     return _with_queue_positions([storage.get_job(job["id"])])[0]
 
 
+def _confirm_webinar_source(source: Path, identity: dict[str, int]) -> None:
+    try:
+        if storage.recording_identity(source) == identity:
+            return
+    except OSError:
+        pass
+    raise HTTPException(status_code=409, detail="Исходный файл изменился во время проверки. Запустите запрос ещё раз.")
+
+
 @app.post("/api/jobs")
 async def enqueue_jobs(
     files: list[UploadFile] = File(...),
     session_id: str = Form(...),
     language: Literal["auto", "ru", "en"] = Form("ru"),
     quality: Literal["fast", "accurate"] = Form("accurate"),
-    model: Literal["studio", "large-v3"] = Form("studio"),
+    model: TranscriptionModel = Form("studio"),
     timestamps: Literal["none", "segments", "words"] = Form("segments"),
     formatting: Literal["formatted", "plain"] = Form("formatted"),
     diarization: bool = Form(False),
@@ -2298,6 +2478,7 @@ async def enqueue_jobs(
                 for upload in files:
                     await upload.close()
                 return [existing]
+    _require_transcription_model(model)
     created = []
     for upload in files:
         safe_name = Path(upload.filename or "audio").name
@@ -2345,7 +2526,7 @@ async def enqueue_jobs(
             )
 
         options = {
-            "language": language,
+            "language": _transcription_language(model, language),
             "quality": quality,
             "timestamps": timestamps,
             "formatting": formatting,
@@ -2353,7 +2534,7 @@ async def enqueue_jobs(
             "audio_track": track,
             "diarization": diarization,
         }
-        if model == "large-v3":
+        if model in ("large-v3", *gigaam.CHECKPOINTS):
             options["model"] = model
         _with_engine(options, engine)
         # Файл мог прийти не из браузера, а от интеграции: отметка нужна,
@@ -2477,14 +2658,15 @@ def diarize_completed_job(job_id: str, payload: JobDiarize | None = None) -> dic
 
 @app.post("/api/jobs/{job_id}/rerun", status_code=202)
 def rerun_completed_job(job_id: str, payload: JobRerun) -> dict:
-    """Полностью повторить Whisper с выбранными параметрами."""
+    """Повторить расшифровку с выбранной моделью."""
+    _require_transcription_model(payload.model)
     engine = _diarization_engine(payload.diarization, payload.diarization_engine)
     try:
         job_state = storage.prepare_job_rerun(
             job_id,
             _with_engine(
                 {
-                    "language": payload.language,
+                    "language": _transcription_language(payload.model, payload.language),
                     "quality": payload.quality,
                     **({"model": payload.model} if payload.model is not None else {}),
                     "diarization": payload.diarization,
@@ -2593,12 +2775,25 @@ def download(
     timestamps: Literal["none", "segments", "words"] | None = None,
     formatting: Literal["formatted", "plain"] | None = None,
 ):
-    if kind not in EXPORT_KINDS:
+    if kind not in EXPORT_KINDS and kind != "webinar-analyzer":
         raise HTTPException(status_code=404, detail="Неизвестный формат")
     try:
         item = storage.get_job(job_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Задание не найдено") from exc
+    if kind == "webinar-analyzer":
+        if item["status"] != "completed":
+            raise HTTPException(status_code=409, detail="Расшифровка записи ещё не готова")
+        try:
+            srt = exporter.webinar_analyzer_srt(item)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        stem = storage.safe_file_name(Path(item["original_name"]).stem, fallback="Запись")
+        return Response(
+            srt,
+            media_type="application/x-subrip",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(stem)}.srt"},
+        )
     if kind in {"txt", "docx"} and (timestamps is not None or formatting is not None):
         path_value = str(exporter.create_job_text_export(
             item, kind, timestamps or item["options"].get("timestamps", "none"),

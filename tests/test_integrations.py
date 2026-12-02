@@ -9,11 +9,19 @@
 """
 from __future__ import annotations
 
+import json
+import os
 import shutil
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
+from fastapi import HTTPException
+
+from backend import app as whisper_app
 from backend import integrations, storage
 
 
@@ -40,6 +48,118 @@ class IntegrationProjectTests(unittest.TestCase):
         storage.DEFAULT_SETTINGS.clear()
         storage.DEFAULT_SETTINGS.update(self._saved["DEFAULTS"])
         shutil.rmtree(self._root, ignore_errors=True)
+
+    def _completed_recording(
+        self, source: Path, *, options: dict | None = None, has_cues: bool = True,
+    ) -> dict:
+        project = storage.create_session("Готовая запись")
+        job = storage.create_job(project["id"], source.name, source, {
+            "language": "ru", "audio_stream_index": 1, **(options or {}),
+        })
+        result = self._root / f"{job['id']}.json"
+        segments = [{"start": 1, "end": 2, "text": "Готовая фраза."}] if has_cues else []
+        result.write_text(json.dumps({"segments": segments}), encoding="utf-8")
+        storage.add_output(job["id"], "json", result)
+        now = storage.utc_now()
+        storage.update_job(job["id"], status="completed", started_at=now, finished_at=now)
+        return storage.get_job(job["id"])
+
+    def _submit_webinar(self, path: Path, request_id: str, **options: object) -> dict:
+        payload = whisper_app.WebinarAnalyzerReferenceJob(
+            source_path=str(path), external_project_id="webinar-1", request_id=request_id, **options,
+        )
+        with patch.object(whisper_app.media, "probe_media", return_value={"audio_streams": [{"index": 1}, {"index": 2}]}):
+            return whisper_app.enqueue_webinar_analyzer_job(payload, self.analyzer.header)
+
+    @patch.object(whisper_app, "enqueue_project_job")
+    def test_webinar_reuses_legacy_result_for_byte_identical_copy(self, enqueue) -> None:
+        original = self._root / "download-1.mp4"
+        original.write_bytes(b"same video data")
+        other_path = self._root / "renamed.mp4"
+        shutil.copyfile(original, other_path)
+        job = self._completed_recording(original)
+
+        result = self._submit_webinar(other_path, "copy")
+        self.assertEqual(result["id"], job["id"])
+        self.assertTrue(result["reused"])
+        self.assertEqual(storage.get_job(job["id"]), job)
+        enqueue.assert_not_called()
+
+    @patch.object(whisper_app, "enqueue_project_job")
+    def test_webinar_does_not_reuse_partial_empty_or_incompatible_results(self, enqueue) -> None:
+        source = self._root / "video.mp4"
+        source.write_bytes(b"one recording")
+        self._completed_recording(source, options={"trim_start_seconds": 1})
+        self._completed_recording(source, options={"audio_stream_index": 2})
+        self._completed_recording(source, options={"language": "en"})
+        self._completed_recording(source, has_cues=False)
+        wrong = self._root / "another" / source.name
+        wrong.parent.mkdir()
+        wrong.write_bytes(b"two recording")
+        self._completed_recording(wrong)
+
+        result = self._submit_webinar(source, "new")
+        self.assertEqual(result["status"], "queued")
+        self.assertFalse(result.get("reused"))
+        retry = self._submit_webinar(source, "new")
+        self.assertEqual(retry["id"], result["id"])
+        enqueue.assert_called_once_with(result["id"])
+
+    @patch.object(whisper_app, "enqueue_project_job")
+    def test_webinar_replay_keeps_the_original_reuse_binding(self, enqueue) -> None:
+        source = self._root / "video.mp4"
+        source.write_bytes(b"recording")
+        job = self._completed_recording(source)
+        self.assertEqual(self._submit_webinar(source, "bound")["id"], job["id"])
+        storage.update_job(job["id"], status="processing")
+        with self.assertRaises(HTTPException) as error:
+            self._submit_webinar(source, "bound")
+        self.assertEqual(error.exception.status_code, 409)
+        enqueue.assert_not_called()
+
+    @patch.object(whisper_app, "enqueue_project_job")
+    def test_webinar_does_not_reuse_replaced_recording_at_same_path(self, enqueue) -> None:
+        for has_identity in (False, True):
+            with self.subTest(has_identity=has_identity):
+                source = self._root / f"video-{has_identity}.mp4"
+                source.write_bytes(b"old video")
+                options = {"_recording_identity": storage.recording_identity(source)} if has_identity else {}
+                old_job = self._completed_recording(source, options=options)
+                source.write_bytes(b"new video")
+                future = time.time() + 2
+                os.utime(source, (future, future))
+                result = self._submit_webinar(source, f"replacement-{has_identity}")
+                self.assertNotEqual(result["id"], old_job["id"])
+                self.assertEqual(result["status"], "queued")
+        self.assertEqual(enqueue.call_count, 2)
+
+    @patch.object(whisper_app, "enqueue_project_job")
+    def test_webinar_explicit_upgrade_bypasses_completed_matching(self, enqueue) -> None:
+        source = self._root / "video.mp4"
+        source.write_bytes(b"recording")
+        job = self._completed_recording(source, options={"quality": "fast"})
+        reused = self._submit_webinar(source, "normal")
+        self.assertEqual(reused["id"], job["id"])
+        self.assertEqual(reused["options"]["quality"], "fast")
+        replacement = self._submit_webinar(source, "accurate", reuse_completed=False)
+        self.assertEqual(replacement["status"], "queued")
+        self.assertEqual(replacement["options"]["quality"], "accurate")
+        enqueue.assert_called_once_with(replacement["id"])
+
+    @patch.object(whisper_app, "enqueue_project_job")
+    def test_webinar_concurrent_retries_enqueue_once(self, enqueue) -> None:
+        source = self._root / "video.mp4"
+        source.write_bytes(b"new recording")
+        with patch.object(whisper_app.media, "probe_media", return_value={"audio_streams": [{"index": 1}]}):
+            payload = whisper_app.WebinarAnalyzerReferenceJob(
+                source_path=str(source), external_project_id="webinar-1", request_id="concurrent",
+            )
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                requests = [workers.submit(whisper_app.enqueue_webinar_analyzer_job, payload, self.analyzer.header)
+                            for _ in range(2)]
+                first, second = [request.result() for request in requests]
+        self.assertEqual(first["id"], second["id"])
+        enqueue.assert_called_once_with(first["id"])
 
     # --- опознание сервиса ---
 

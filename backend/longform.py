@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import storage
+from .gigaam import CHECKPOINTS
 
 
 # Окно 30 минут: при измеренных 3.4 ГБ на час пик держится около 1.7 ГБ, что
@@ -51,27 +52,32 @@ TRANSCRIPTION_PROFILE = "full-audio-v1"
 
 
 def profile(options: dict[str, Any]) -> str:
-    if options.get("model") == "large-v3":
+    model = options.get("model")
+    if model in CHECKPOINTS:
+        return f"{model}-{CHECKPOINTS[model].revision[:7]}"
+    if model == "large-v3":
         return "large-v3-speech-turns-rubert-v3" if options.get("quality") == "accurate" else "large-v3-fast-v1"
     return "telegram-speech-v1-no-prompt" if options.get("integration_source") == "telegram" else TRANSCRIPTION_PROFILE
 
 
-def plan(duration_seconds: float) -> list[tuple[float, float]]:
+def plan(duration_seconds: float, *, window_seconds: float | None = None) -> list[tuple[float, float]]:
     """Окна [начало, конец) на шкале обрабатываемого куска.
 
     Пустой список означает «обрабатывать целиком», как раньше.
     """
     total = float(duration_seconds or 0)
-    if total <= 0 or total <= WINDOW_THRESHOLD:
+    threshold = WINDOW_THRESHOLD if window_seconds is None else window_seconds
+    window = WINDOW_SECONDS if window_seconds is None else window_seconds
+    if total <= 0 or total <= threshold:
         return []
     windows: list[tuple[float, float]] = []
     start = 0.0
     while start < total:
-        end = min(total, start + WINDOW_SECONDS)
+        end = min(total, start + window)
         windows.append((start, end))
         # Последний огрызок короче четверти окна прицепляем к предыдущему: иначе
         # на файле в 30 минут и 40 секунд появилось бы окно на 40 секунд.
-        if total - end < WINDOW_SECONDS / 4 and end < total:
+        if total - end < window / 4 and end < total:
             windows[-1] = (start, total)
             break
         start = end
@@ -112,7 +118,9 @@ def _path(job: dict[str, Any]) -> Path:
     )
 
 
-def load(job: dict[str, Any], expected: str) -> tuple[float, list[dict[str, Any]]]:
+def load(
+    job: dict[str, Any], expected: str, *, metadata: dict[str, Any] | None = None,
+) -> tuple[float, list[dict[str, Any]]]:
     """Сколько уже сделано: (начало первого недоделанного окна, сегменты).
 
     При несовпадении отпечатка или битом файле возвращает начало с нуля —
@@ -134,6 +142,8 @@ def load(job: dict[str, Any], expected: str) -> tuple[float, list[dict[str, Any]
         done_until = float(payload.get("done_until") or 0)
     except (TypeError, ValueError):
         return 0.0, []
+    if metadata is not None and payload.get("device") in ("cuda", "cpu"):
+        metadata["device"] = payload["device"]
     return max(0.0, done_until), segments
 
 
@@ -142,6 +152,8 @@ def save(
     expected: str,
     done_until: float,
     segments: list[dict[str, Any]],
+    *,
+    device: str | None = None,
 ) -> None:
     """Дописать результат после очередного окна.
 
@@ -157,6 +169,7 @@ def save(
                 "signature": expected,
                 "done_until": done_until,
                 "segments": segments,
+                **({"device": device} if device is not None else {}),
             },
             ensure_ascii=False,
         ),

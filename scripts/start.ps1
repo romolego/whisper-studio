@@ -96,9 +96,12 @@ function Get-ServiceProcess(
     return $process
 }
 
-function Wait-ForUrl([string]$url, [int]$seconds) {
+function Wait-ForUrl([string]$url, [int]$seconds, [System.Diagnostics.Process]$process) {
     $deadline = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $deadline) {
+        if ($process -and $process.HasExited) {
+            return $false
+        }
         try {
             $response = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 2
             if ($response.StatusCode -ge 200 -and $response.StatusCode -lt 500) {
@@ -188,9 +191,8 @@ function Get-VerifiedBackendPortProcess {
     return $null
 }
 
-# Межпроцессная защита дополняет lock в Webinar Analyzer. Она нужна, если
-# start.ps1 почти одновременно вызовут два разных процесса (например Analyzer
-# и ручной запуск): проверка PID и запись backend.pid должны быть атомарны.
+# Проверка PID и запись backend.pid должны быть атомарны при одновременном запуске.
+$backendStartupTimeoutSeconds = 120
 $backendStartMutex = [System.Threading.Mutex]::new(
     $false,
     "Local\WebinarAnalyzerWhisperBackend8765Start"
@@ -199,7 +201,7 @@ $backendStartMutexHeld = $false
 try {
     try {
         $backendStartMutexHeld = $backendStartMutex.WaitOne(
-            [TimeSpan]::FromSeconds(55)
+            [TimeSpan]::FromSeconds($backendStartupTimeoutSeconds + 10)
         )
     }
     catch [System.Threading.AbandonedMutexException] {
@@ -228,7 +230,10 @@ try {
             )
         }
     }
-    if (-not $backendProcess) {
+    if ($backendProcess) {
+        $backend = Get-Process -Id $backendProcess.ProcessId -ErrorAction SilentlyContinue
+    }
+    else {
         $backendEnvironmentPath = $env:PATH
         if (Test-Path -LiteralPath $cudaBin) {
             $env:PATH = "$cudaBin;$env:PATH"
@@ -257,12 +262,18 @@ try {
         }
     }
 
-    if (-not (Wait-ForUrl "http://127.0.0.1:8765/api/health" 45)) {
+    if (-not $backend -or -not (Wait-ForUrl "http://127.0.0.1:8765/api/health" $backendStartupTimeoutSeconds $backend)) {
         $backendLog = Join-Path $logsDir "backend.err.log"
         if (Test-Path -LiteralPath $backendLog) {
             Get-Content -LiteralPath $backendLog -Tail 20 | Write-Host
         }
-        throw "Сервер распознавания не запустился. Проверьте logs\backend.err.log."
+        if (-not $backend -or $backend.HasExited) {
+            throw "Процесс Whisper завершился до готовности. Проверьте logs\backend.err.log."
+        }
+        throw (
+            "Сервер Whisper не ответил за $backendStartupTimeoutSeconds секунд. " +
+            "Процесс ещё работает. Проверьте logs\backend.err.log."
+        )
     }
     # Один ответ /health недостаточен: его мог вернуть старый процесс, пока
     # только что созданный уже завершился из-за занятого порта.
@@ -283,7 +294,7 @@ finally {
 
 if ($BackendOnly) {
     Write-Host ""
-    Write-Host "Локальный Whisper API запущен: http://127.0.0.1:8765" -ForegroundColor Green
+    Write-Host "API студии распознавания речи запущен: http://127.0.0.1:8765" -ForegroundColor Green
     exit 0
 }
 
@@ -396,4 +407,4 @@ if (-not $NoBrowser) {
     Start-Process $frontendUrl
 }
 Write-Host ""
-Write-Host "Локальный Whisper запущен: $frontendUrl" -ForegroundColor Green
+Write-Host "Студия распознавания речи запущена: $frontendUrl" -ForegroundColor Green

@@ -20,6 +20,23 @@ function action(name, state) {
 const noop = () => {};
 const submit = { preventDefault: noop };
 
+test("full copying and downloads respect the speaker view without applying its filter", () => {
+  for (const speakers of ["off", "on"]) {
+    const query = action("variantQuery", {
+      URLSearchParams,
+      viewTimestamps: "segments",
+      viewFormatting: "plain",
+      viewSpeakers: speakers,
+      speakerFilterValue: "job:SPEAKER_01",
+    });
+    assert.equal(query(), `timestamps=segments&formatting=plain&speakers=${speakers}`);
+    assert.equal(
+      query(true),
+      `timestamps=segments&formatting=plain&speakers=${speakers}&speaker_keys=job%3ASPEAKER_01`,
+    );
+  }
+});
+
 test("a pending creation handles two submits once and unlocks after failure", async () => {
   let release, calls = 0;
   const opened = [], notices = [];

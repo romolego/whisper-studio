@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import diarization, runtime, storage
+from . import diarization, gigaam, runtime, storage
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -181,6 +181,29 @@ def _whisper_component(
         size_bytes=_dir_size(folder),
         installed_at=_installed_at(binary) if present else None,
     )
+
+
+def _gigaam_components() -> list[dict[str, Any]]:
+    items = []
+    for key, checkpoint in gigaam.CHECKPOINTS.items():
+        path = gigaam.model_path(key)
+        try:
+            gigaam.require_ready(key)
+            present = True
+        except RuntimeError:
+            present = False
+        variant = "CTC" if checkpoint.variant == "ctc" else "RNN-T"
+        items.append(_component(
+            key, f"GigaAM v4 {variant}", "model", present, required=False,
+            detail="Русский и английский · таймкоды слов" if present else "не установлена",
+            path=str(path),
+            source=f"https://huggingface.co/{gigaam.REPO}/tree/{checkpoint.revision}",
+            impact=f"Недоступен вариант {variant}",
+            command=gigaam.install_command(key),
+            size_bytes=_dir_size(path),
+            installed_at=_installed_at(path / "model.safetensors") if present else None,
+        ))
+    return items
 
 
 def _pyannote_component() -> dict[str, Any]:
@@ -412,7 +435,7 @@ def inventory(refresh: bool = False) -> dict[str, Any]:
             from concurrent.futures import ThreadPoolExecutor
 
             def models() -> list[dict[str, Any]]:
-                return [_whisper_component(*model) for model in WHISPER_MODELS]
+                return [_whisper_component(*model) for model in WHISPER_MODELS] + _gigaam_components()
 
             with ThreadPoolExecutor(max_workers=4) as pool:
                 tasks = [

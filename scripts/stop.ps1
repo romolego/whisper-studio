@@ -116,4 +116,4 @@ Remove-Item -LiteralPath (Join-Path $runtimeDir "frontend.port") `
     -Force -ErrorAction SilentlyContinue
 
 Write-Host ""
-Write-Host "Локальный Whisper остановлен." -ForegroundColor Yellow
+Write-Host "Студия распознавания речи остановлена." -ForegroundColor Yellow
