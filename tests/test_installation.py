@@ -304,6 +304,7 @@ function Invoke-External {
         self.assertTrue(any("torch==2.11.0+cpu" in arguments for arguments in packages))
         self.assertFalse(any("scripts.install_cuda" in c["arguments"] for c in calls))
         self.assertTrue(any("scripts.check_runtime" in c["arguments"] for c in calls))
+        self.assertIn(["-m", "scripts.install_gigaam", "--model", "ctc"], [c["arguments"] for c in calls])
 
     def test_full_gpu_flow_uses_cuda_torch_and_downloads_whisper_dlls(self):
         result, calls = self.run_isolated_install("cuda")
@@ -312,6 +313,7 @@ function Invoke-External {
         self.assertTrue(any("torch==2.11.0+cu126" in arguments for arguments in packages))
         self.assertFalse(any("torch==2.11.0+cpu" in arguments for arguments in packages))
         self.assertTrue(any("scripts.install_cuda" in c["arguments"] for c in calls))
+        self.assertIn(["-m", "scripts.install_gigaam", "--model", "ctc"], [c["arguments"] for c in calls])
 
     def test_failed_device_check_fails_the_installation(self):
         result, _ = self.run_isolated_install("cuda", fail_compute=True)

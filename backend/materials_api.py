@@ -67,8 +67,15 @@ def prompt_input(project_id: str, kind: str,
                   exporter.parse_speaker_keys(speaker_keys)) if include_transcript else "")
     if include_transcript and not text.strip():
         raise HTTPException(409, "В проекте пока нет готовой транскрибации в выбранном виде")
+    blocks = [prompt["text"]]
+    if include_transcript:
+        if kind == "answers":
+            questions = _call(materials.get, project_id)["questions"]
+            if questions.strip():
+                blocks.append("Заданные вопросы:\n" + questions)
+        blocks.append("Транскрибация:\n" + text)
     result = {"project_id": project_id, "kind": kind, "prompt": prompt["text"],
-              "transcript": text, "input": prompt["text"] + ("\n\nТранскрибация:\n" + text if include_transcript else "")}
+              "transcript": text, "input": "\n\n".join(blocks)}
     if include_materials:
         if prompt["type"] != "images":
             raise HTTPException(422, "Материалы добавляются к промпту схемы")
@@ -78,6 +85,8 @@ def prompt_input(project_id: str, kind: str,
             blocks.append("Резюме:\n" + data["summary"])
         if data["minutes"].strip():
             blocks.append("Цифровой протокол:\n" + data["minutes"])
+        if data["answers"].strip():
+            blocks.append("Ответы на вопросы:\n" + data["answers"])
         for key, value in data["texts"].items():
             if value.strip():
                 blocks.append(data["definitions"][key]["label"] + ":\n" + value)

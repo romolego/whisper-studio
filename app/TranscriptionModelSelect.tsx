@@ -22,10 +22,14 @@ export function TranscriptionModelSelect({
   value,
   onChange,
   unavailable,
+  disabled = false,
+  label = "Модель распознавания",
 }: {
   value: TranscriptionModel;
   onChange: (model: TranscriptionModel) => void;
   unavailable: (model: TranscriptionModel) => boolean;
+  disabled?: boolean;
+  label?: string;
 }) {
   // Полная Whisper уже встречается в старых заданиях, но ставится отдельно.
   const choices = (Object.keys(transcriptionModelLabels) as TranscriptionModel[]).filter(
@@ -33,8 +37,9 @@ export function TranscriptionModelSelect({
   );
   return (
     <select
-      aria-label="Модель распознавания"
+      aria-label={label}
       value={value}
+      disabled={disabled}
       title={modelDescriptions[value]}
       onChange={(event) => onChange(event.target.value as TranscriptionModel)}
     >

@@ -21,14 +21,26 @@ def defaults() -> list[dict]:
 
 def _read() -> dict:
     path = storage.DATA_DIR / "prompt-catalog.json"
+    builtin = defaults()
+    answers = next(item for item in builtin if item["id"] == "answers")
     if not path.exists():
-        return {"revision": 0, "enabled": True, "prompts": defaults(), "types": {}}
+        return {"revision": 0, "enabled": True, "prompts": builtin, "types": {"answers": "text"}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if (not isinstance(data, dict) or type(data.get("revision")) is not int
                 or type(data.get("enabled")) is not bool or not isinstance(data.get("prompts"), list)):
             raise ValueError()
-        _validate(data["prompts"], data.get("types", {}))
+        types = data.get("types", {})
+        _validate(data["prompts"], types)
+        needs_answers = "answers" not in types
+        if needs_answers:
+            if not any(item["id"] == "answers" for item in data["prompts"]):
+                data["prompts"].append(answers)
+            data["types"] = types | {"answers": "text"}
+        ordered = sorted(data["prompts"], key=lambda item: item["id"] == "diagram")
+        if needs_answers or ordered != data["prompts"]:
+            data["revision"] += 1
+        data["prompts"] = ordered
         return data
     except (ValueError, TypeError, KeyError) as exc:
         raise RuntimeError("Настройки промптов повреждены. Файл оставлен без изменений.") from exc
@@ -40,13 +52,14 @@ def get() -> dict:
 
 
 def _validate(items: list[dict], known: dict) -> None:
-    fixed = {item["id"]: item["type"] for item in defaults()} | known
+    builtin = {item["id"]: item["type"] for item in defaults()}
+    fixed = known | builtin
     ids = set()
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("Неверное описание промпта")
         key = item.get("id", "")
-        if (key not in {"summary", "minutes", "diagram"} and not re.fullmatch(CUSTOM_ID, key)) or key in ids:
+        if (key not in builtin and not re.fullmatch(CUSTOM_ID, key)) or key in ids:
             raise ValueError("Неверный или повторяющийся ID промпта")
         ids.add(key)
         if item.get("type") not in {"text", "images"} or (key in fixed and item["type"] != fixed[key]):
@@ -63,6 +76,7 @@ def save(enabled: bool, items: list[dict], revision: int) -> dict:
     with project_lock("prompt-catalog"):
         current = _read()
         _validate(items, current.get("types", {}))
+        items = sorted(items, key=lambda item: item["id"] == "diagram")
         if current["enabled"] == enabled and current["prompts"] == items:
             return get()
         if current["revision"] != revision:

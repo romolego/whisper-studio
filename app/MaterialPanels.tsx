@@ -232,7 +232,7 @@ export function PackagePanel({ store, query, defaultInclude, transcriptFormat, o
     finally { setDownloading(false); }
   }
   return <>
-    <strong className="prompt-title">Скачать материалы проекта <Hint text="Резюме и протокол — Word, схемы — в исходном формате. Транскрибация — с текущими настройками просмотра." /></strong>
+    <strong className="prompt-title">Скачать материалы проекта <Hint text="Заполненные тексты, список вопросов и ответы сохраняются в Word. Схемы сохраняются в исходном формате." /></strong>
     <div className="prompt-copy-actions">
       <button type="button" disabled={downloading || store.busy} onClick={() => void run(false)}>↓ По отдельным файлам</button>
       <button type="button" disabled={downloading || store.busy} onClick={() => void run(true)}>↓ ZIP</button>

@@ -13,6 +13,9 @@ from . import cancellation, runtime
 
 TranscriptionModel = Literal["studio", "large-v3", "gigaam-v4-ctc", "gigaam-v4-rnnt"]
 TRANSCRIPTION_MODELS = get_args(TranscriptionModel)
+DictationModel = Literal["studio", "gigaam-v4-ctc", "gigaam-v4-rnnt"]
+DICTATION_MODELS = get_args(DictationModel)
+DEFAULT_MODEL = "gigaam-v4-ctc"
 REPO = "ai-sage/GigaAM-v4"
 WINDOW_SECONDS = 600.0
 ROOT = Path(__file__).resolve().parents[1]

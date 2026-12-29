@@ -71,6 +71,7 @@ type Settings = {
   default_view_formatting: "formatted" | "plain";
   default_view_speakers: "off" | "on";
   default_diarization: "off" | "on";
+  dictation_default_model: TranscriptionModel;
   dictation_default_language: "ru" | "en" | "auto";
   dictation_default_quality: "fast" | "accurate";
   dictation_insert_mode: "end" | "cursor";
@@ -424,6 +425,7 @@ type DictationFragment = {
   language: "auto" | "ru" | "en";
   quality: "fast" | "accurate";
   detected_language: string | null;
+  model: TranscriptionModel;
   processing_seconds: number | null;
   error: string | null;
   created_at: string;
@@ -471,6 +473,7 @@ type PendingRecording = {
   durationSeconds: number;
   language: "auto" | "ru" | "en";
   quality: "fast" | "accurate";
+  model?: TranscriptionModel;
   createdAt: string;
 };
 
@@ -491,6 +494,7 @@ const initialSettings: Settings = {
   default_diarization: "off",
   dictation_default_language: "ru",
   dictation_default_quality: "fast",
+  dictation_default_model: "studio",
   dictation_insert_mode: "end",
   project_name_format: "date_title",
   project_view: "folders",
@@ -1578,6 +1582,8 @@ export default function Home() {
   );
   const [dictationLanguage, setDictationLanguage] =
     useState<"auto" | "ru" | "en">("ru");
+  const [dictationModelOverride, setDictationModelOverride] = useState<TranscriptionModel | null>(null);
+  const dictationModel = dictationModelOverride ?? settings.dictation_default_model ?? "studio";
   const [dictationQuality, setDictationQuality] =
     useState<"fast" | "accurate">("fast");
   const [recording, setRecording] = useState(false);
@@ -2443,6 +2449,7 @@ export default function Home() {
     body.append("duration_seconds", String(item.durationSeconds));
     body.append("language", item.language);
     body.append("quality", item.quality);
+    body.append("model", item.model ?? "studio");
     const response = await fetch(
       `${API}/dictations/${item.messageId}/fragments`,
       { method: "POST", body },
@@ -2491,8 +2498,9 @@ export default function Home() {
       messageId,
       blob,
       durationSeconds,
-      language: dictationLanguage,
+      language: isGigaAM(dictationModel) ? "auto" : dictationLanguage,
       quality: dictationQuality,
+      model: dictationModel,
       createdAt: new Date().toISOString(),
     };
     setSavingRecording(true);
@@ -2528,6 +2536,10 @@ export default function Home() {
 
   async function startDictationRecording() {
     if (recording || startingRecording) return;
+    if (transcriptionModelUnavailable(dictationModel)) {
+      setNotice("Установите выбранную модель или выберите другую в диктовке");
+      return;
+    }
     if (savingRecording) {
       setNotice("Предыдущий фрагмент ещё сохраняется");
       return;
@@ -3541,6 +3553,7 @@ export default function Home() {
     if (key === "dictation_default_quality") {
       setDictationQuality(value as Settings["dictation_default_quality"]);
     }
+    if (key === "dictation_default_model") setDictationModelOverride(null);
     if (key === "download_transcribe") {
       setUrlTranscribe(value === "on");
     }
@@ -6295,6 +6308,14 @@ export default function Home() {
                       состоянием микрофона и не спорят с кнопкой за внимание.
                       Подписей нет — варианты внутри списков говорят сами. */}
                   <div className="dictation-options">
+                    <TranscriptionModelSelect
+                      label="Модель диктовки"
+                      value={dictationModel}
+                      disabled={recording || startingRecording || savingRecording || online === null}
+                      onChange={setDictationModelOverride}
+                      unavailable={transcriptionModelUnavailable}
+                    />
+                    {!isGigaAM(dictationModel) && <>
                     <select
                       title="Язык распознавания"
                       aria-label="Язык распознавания"
@@ -6328,6 +6349,7 @@ export default function Home() {
                       <option value="accurate">Точно</option>
                       <option value="fast">Быстро</option>
                     </select>
+                    </>}
                   </div>
                   <time>{formatRecorderTime(recordingSeconds)}</time>
                 </div>
@@ -6385,7 +6407,7 @@ export default function Home() {
                       className="record-start"
                       type="button"
                       onClick={startDictationRecording}
-                      disabled={savingRecording || startingRecording || confirmingDictation}
+                      disabled={savingRecording || startingRecording || confirmingDictation || online === null}
                     >
                       <span>●</span>
                       {startingRecording
@@ -6445,7 +6467,7 @@ export default function Home() {
                           </strong>
                           <small>
                             {formatDuration(fragment.duration_seconds)} ·{" "}
-                            {languageLabels[fragment.language]}
+                            {transcriptionModelLabels[fragment.model ?? "studio"]} · {languageLabels[fragment.language]}
                             {fragment.processing_seconds
                               ? ` · обработка ${formatDuration(fragment.processing_seconds)}`
                               : ""}
@@ -7838,6 +7860,19 @@ export default function Home() {
                     </h2>
                   </div>
                 </div>
+                <div className="setting-row recognition-model-setting">
+                  <div>
+                    <strong>Модель диктовки по умолчанию</strong>
+                    <small>GigaAM v4 CTC подходит для быстрой диктовки на русском.</small>
+                  </div>
+                  <TranscriptionModelSelect
+                    label="Модель диктовки по умолчанию"
+                    value={settings.dictation_default_model ?? "studio"}
+                    onChange={(model) => void saveSetting("dictation_default_model", model)}
+                    unavailable={transcriptionModelUnavailable}
+                  />
+                </div>
+                {!isGigaAM(settings.dictation_default_model) && <>
                 <div className="setting-row">
                   <div>
                     <strong>
@@ -7888,6 +7923,7 @@ export default function Home() {
                     ))}
                   </div>
                 </div>
+                </>}
                 <div className="setting-row stacked">
                   <div>
                     <strong>

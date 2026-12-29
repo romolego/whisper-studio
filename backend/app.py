@@ -32,7 +32,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from . import cancellation
-from .gigaam import TranscriptionModel
+from .gigaam import DictationModel, TranscriptionModel
 from .project_locks import project_lock
 from .remote_api import router as remote_router
 from .materials_api import router as materials_router, batch_router as materials_batch_router
@@ -151,6 +151,7 @@ class SettingsPatch(BaseModel):
     default_view_formatting: Literal["formatted", "plain"] | None = None
     default_view_speakers: Literal["off", "on"] | None = None
     default_diarization: Literal["off", "on"] | None = None
+    dictation_default_model: DictationModel | None = None
     dictation_default_language: Literal["auto", "ru", "en"] | None = None
     dictation_default_quality: Literal["fast", "accurate"] | None = None
     dictation_insert_mode: Literal["end", "cursor"] | None = None
@@ -888,6 +889,7 @@ def _require_transcription_model(model: str | None) -> None:
 def edit_settings(payload: SettingsPatch) -> dict[str, str]:
     values = payload.model_dump(exclude_none=True)
     _require_transcription_model(payload.default_transcription_model)
+    _require_transcription_model(payload.dictation_default_model)
     try:
         return storage.update_settings(values)
     except ValueError as exc:
@@ -1890,6 +1892,7 @@ async def add_dictation_fragment(
     duration_seconds: float = Form(0),
     language: Literal["auto", "ru", "en"] = Form("ru"),
     quality: Literal["fast", "accurate"] = Form("accurate"),
+    model: DictationModel | None = Form(None),
 ) -> dict:
     try:
         storage.get_dictation_message(message_id)
@@ -1899,6 +1902,7 @@ async def add_dictation_fragment(
             detail="Диктовка не найдена",
         ) from exc
 
+    selected_model = model or storage.get_settings()["dictation_default_model"]
     fragment_id = uuid.uuid4().hex
     base_mime = (audio.content_type or "").split(";", 1)[0].lower()
     if not base_mime or base_mime == "application/octet-stream":
@@ -1950,8 +1954,9 @@ async def add_dictation_fragment(
             destination,
             base_mime,
             actual_duration,
-            language,
+            _transcription_language(selected_model, language),
             quality,
+            model=selected_model,
             status=status,
             error=probe_error,
         )
@@ -2071,6 +2076,7 @@ def dictation_to_project(message_id: str, payload: DictationToProject) -> dict:
             {
                 "language": fragment["language"],
                 "quality": fragment["quality"],
+                "model": fragment["model"],
                 "timestamps": "segments",
                 "formatting": "formatted",
                 "diarization": False,
@@ -2450,7 +2456,7 @@ async def enqueue_jobs(
     session_id: str = Form(...),
     language: Literal["auto", "ru", "en"] = Form("ru"),
     quality: Literal["fast", "accurate"] = Form("accurate"),
-    model: TranscriptionModel = Form("studio"),
+    model: TranscriptionModel | None = Form(None),
     timestamps: Literal["none", "segments", "words"] = Form("segments"),
     formatting: Literal["formatted", "plain"] = Form("formatted"),
     diarization: bool = Form(False),
@@ -2478,6 +2484,7 @@ async def enqueue_jobs(
                 for upload in files:
                     await upload.close()
                 return [existing]
+    model = model or storage.get_settings()["default_transcription_model"]
     _require_transcription_model(model)
     created = []
     for upload in files:

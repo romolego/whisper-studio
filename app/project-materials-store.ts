@@ -1,9 +1,9 @@
 // Editors for one API/project share a queue, even across a quick leave/reopen.
 export type ImageMaterial = { id: string; name: string; file: string; note: string; prompt_id?: string };
-export type Materials = { revision: number; summary: string; minutes: string; images: ImageMaterial[]; updated_at: string | null; texts?: Record<string, string>; definitions?: Record<string, { label: string; type: "text" | "images" }> };
+export type Materials = { revision: number; summary: string; minutes: string; answers?: string; questions?: string; images: ImageMaterial[]; updated_at: string | null; texts?: Record<string, string>; definitions?: Record<string, { label: string; type: "text" | "images" }> };
 export type TextKind = string;
 export function materialText(data: Materials | null, key: string): string {
-  return key === "summary" || key === "minutes" ? data?.[key] || "" : data?.texts?.[key] || "";
+  return key === "summary" || key === "minutes" || key === "answers" || key === "questions" ? data?.[key] || "" : data?.texts?.[key] || "";
 }
 type Draft = { value: string; original: string | undefined };
 type DraftStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -14,7 +14,7 @@ export const EMPTY_MATERIALS: MaterialSnapshot = { data: null, persisted: null, 
 function original(data: Materials, key: string): string | undefined {
   return key.startsWith("image:") ? data.images.find(image => image.id === key.slice(6))?.note : materialText(data, key);
 }
-function isDraftKey(key: string) { return key === "summary" || key === "minutes" || /^custom_[a-f0-9]{32}$/.test(key) || /^image:[a-f0-9]{32}$/.test(key); }
+function isDraftKey(key: string) { return ["summary", "minutes", "answers", "questions"].includes(key) || /^custom_[a-f0-9]{32}$/.test(key) || /^image:[a-f0-9]{32}$/.test(key); }
 function message(reason: unknown) { return reason instanceof Error ? reason.message : "Ошибка сохранения материалов"; }
 
 export class ProjectMaterialsStore {
@@ -47,6 +47,8 @@ export class ProjectMaterialsStore {
     const data = this.server ? { ...this.server,
       summary: this.pending.get("summary")?.value ?? this.server.summary,
       minutes: this.pending.get("minutes")?.value ?? this.server.minutes,
+      answers: this.pending.get("answers")?.value ?? this.server.answers,
+      questions: this.pending.get("questions")?.value ?? this.server.questions,
       texts: { ...this.server.texts, ...Object.fromEntries([...this.pending].filter(([key]) => key.startsWith("custom_")).map(([key, draft]) => [key, draft.value])) },
       images: this.server.images.map(image => ({ ...image, note: this.pending.get(`image:${image.id}`)?.value ?? image.note })),
     } : null;

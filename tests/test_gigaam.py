@@ -48,7 +48,8 @@ class GigaAMStudioTests(unittest.TestCase):
              patch.object(storage, "remove_media_record"), \
              patch.object(app.media, "clear_track_previews"), \
              patch.object(app, "enqueue_project_job"):
-            self.assertEqual(app.settings()["default_transcription_model"], "studio")
+            self.assertEqual(app.settings()["default_transcription_model"], chosen)
+            self.assertEqual(app.settings()["dictation_default_model"], chosen)
             response = app.edit_settings(app.SettingsPatch(default_transcription_model=chosen))
             self.assertEqual(response["default_transcription_model"], chosen)
             request = {"items": [{"media_id": "staged", "audio_stream_index": 0}]}
@@ -65,6 +66,18 @@ class GigaAMStudioTests(unittest.TestCase):
                 download = app.UrlDownloadStart(url="https://example.com/audio", transcription_model=model)
                 self.assertEqual(rerun.model, model)
                 self.assertEqual(download.transcription_model, model)
+
+    def test_legacy_seeded_whisper_switches_to_ctc_and_new_choice_survives_restart(self):
+        storage.update_settings({"default_transcription_model": "studio"})
+        with storage.connect() as db:
+            db.execute("PRAGMA user_version = 0")
+        with patch.object(app.gigaam, "require_ready"):
+            storage.init_db()
+            self.assertEqual(storage.get_settings()["default_transcription_model"], "gigaam-v4-ctc")
+            storage.update_settings({"default_transcription_model": "studio", "dictation_default_model": "studio"})
+            storage.init_db()
+            self.assertEqual(storage.get_settings()["default_transcription_model"], "studio")
+            self.assertEqual(storage.get_settings()["dictation_default_model"], "studio")
 
     def test_missing_model_leaves_prior_default_and_upload_untouched(self):
         with patch("backend.app.gigaam.require_ready", side_effect=RuntimeError("GigaAM не установлена")):

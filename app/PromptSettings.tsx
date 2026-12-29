@@ -57,11 +57,11 @@ function PromptEditor({ item, index, count, onSave, onCancel, onDelete }: {
       <label><span>Текст промпта</span><textarea aria-label="Текст промпта" rows={9} maxLength={2000000} required value={value.text}
         onChange={event => setValue({ ...value, text: event.target.value })} /></label>
       {item && <div className="prompt-settings-actions prompt-editor-controls">
-        <div className="prompt-settings-order" role="group" aria-label="Порядок промпта">
+        {item.id !== "diagram" && <div className="prompt-settings-order" role="group" aria-label="Порядок промпта">
           <button className="prompt-settings-action" type="button" aria-label={`Выше: ${item.label}`} title="Выше" disabled={position === 0} onClick={() => setPosition(position - 1)}>↑</button>
           <span aria-live="polite">{position + 1} из {count}</span>
           <button className="prompt-settings-action" type="button" aria-label={`Ниже: ${item.label}`} title="Ниже" disabled={position === count - 1} onClick={() => setPosition(position + 1)}>↓</button>
-        </div>
+        </div>}
         <button className="prompt-settings-action danger-ghost" type="button" aria-label={`Удалить промпт: ${item.label}`} title="Удалить промпт" onClick={onDelete}>×</button>
       </div>}
       <div className="modal-actions">
@@ -217,7 +217,7 @@ export default function PromptSettings({ api }: { api: string }) {
       </div>
     </div>}
     {editing && <PromptEditor item={editing === "new" ? null : editing}
-      index={editing === "new" ? 0 : Math.max(0, draft?.prompts.findIndex(item => item.id === editing.id) ?? 0)} count={draft?.prompts.length ?? 0}
+      index={editing === "new" ? 0 : Math.max(0, draft?.prompts.findIndex(item => item.id === editing.id) ?? 0)} count={draft?.prompts.filter(item => item.id !== "diagram").length ?? 0}
       onCancel={() => setEditing(null)} onSave={(prompt, position) => {
       update(value => {
         const prompts = [...value.prompts];
@@ -226,7 +226,9 @@ export default function PromptSettings({ api }: { api: string }) {
           if (previous < 0) return value;
           prompts.splice(previous, 1);
         }
-        prompts.splice(editing === "new" ? prompts.length : position, 0, prompt);
+        const diagram = prompts.findIndex(item => item.id === "diagram");
+        const last = diagram < 0 ? prompts.length : diagram;
+        prompts.splice(editing === "new" ? last : Math.min(position, last), 0, prompt);
         return { ...value, prompts };
       });
       setEditing(null); void save();

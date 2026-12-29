@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from docx import Document
+from docx.oxml.ns import qn
 from fastapi import HTTPException
 
 from backend import material_exports, materials, materials_api, storage
@@ -59,6 +60,31 @@ class MaterialsTests(unittest.TestCase):
         with self.assertRaises(materials.Conflict):
             materials.save_text(self.project, "summary", "Устаревшее окно", 0)
         self.assertEqual(materials.get(self.project)["summary"], "Первый результат")
+
+    def test_markdown_structure_and_styles_match_between_docx_and_zip(self):
+        markdown = (
+            "# План встречи\n\n**Когда начнём?**\n\n"
+            "3. *В понедельник*.\n   - Проверить [план](https://example.com/plan).\n"
+            "4. Назначить ответственного.\n\n"
+            "| Вопрос | Ответ |\n| --- | --- |\n| Срок | **Понедельник** |\n"
+        )
+        materials.save_text(self.project, "answers", markdown, 0)
+        direct = materials.text_file(self.project, "answers", "docx")[1]
+        package = materials_api.package(self.project, "zip", include_transcript=False)
+        with zipfile.ZipFile(io.BytesIO(package.body)) as archive:
+            zipped = Document(io.BytesIO(archive.read("Ответы на вопросы.docx")))
+        document = Document(io.BytesIO(direct))
+        self.assertEqual(str(zipped.element.xml), str(document.element.xml))
+        self.assertEqual(document.styles["Heading 1"].font.name, "Times New Roman")
+        self.assertEqual(str(document.styles["Heading 1"].font.color.rgb), "000000")
+        self.assertEqual(document.paragraphs[0].style.name, "Heading 1")
+        self.assertTrue(document.paragraphs[1].runs[0].bold)
+        self.assertTrue(document.paragraphs[2].runs[0].italic)
+        self.assertIsNotNone(document.paragraphs[2]._p.pPr.numPr)
+        self.assertEqual(document.paragraphs[3].hyperlinks[0].url, "https://example.com/plan")
+        self.assertEqual(document.tables[0].cell(1, 1).text, "Понедельник")
+        self.assertTrue(document.tables[0].cell(1, 1).paragraphs[0].runs[0].bold)
+        self.assertEqual(document.paragraphs[0].style.element.rPr.rFonts.get(qn("w:asciiTheme")), None)
 
     def test_simultaneous_agent_and_browser_exactly_one_writer(self):
         def write(value):

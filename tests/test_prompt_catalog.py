@@ -7,6 +7,8 @@ from unittest.mock import patch
 from urllib.parse import unquote
 import zipfile
 
+from docx import Document
+
 from backend import materials, materials_api, prompt_catalog, storage
 from tests import test_materials as fixture
 PNG = fixture.PNG
@@ -23,9 +25,38 @@ class PromptCatalogTests(unittest.TestCase):
         state = prompt_catalog.get()
         return prompt_catalog.save(True, state["prompts"] + list(items), state["revision"])
 
-    def test_defaults_are_unchanged_and_read_does_not_write_configuration(self):
-        self.assertEqual([item["id"] for item in prompt_catalog.get()["prompts"]], ["summary", "minutes", "diagram"])
+    def test_defaults_include_answers_and_read_does_not_write_configuration(self):
+        self.assertEqual([item["id"] for item in prompt_catalog.get()["prompts"]], ["summary", "minutes", "answers", "diagram"])
         self.assertFalse((self.root / "prompt-catalog.json").exists())
+
+    def test_legacy_catalog_gets_answers_without_restoring_removed_prompts(self):
+        path = self.root / "prompt-catalog.json"
+        diagram = prompt_catalog.defaults()[-1]
+        path.write_text(json.dumps({"revision": 7, "enabled": True, "prompts": [diagram], "types": {}}), encoding="utf-8")
+        state = prompt_catalog.get()
+        self.assertEqual([item["id"] for item in state["prompts"]], ["answers", "diagram"])
+        prompt_catalog.save(True, [diagram], state["revision"])
+        self.assertEqual([item["id"] for item in prompt_catalog.get()["prompts"]], ["diagram"])
+
+    def test_answers_prompt_uses_saved_questions_and_package_includes_questions_and_answers(self):
+        questions = "2. Когда начнём?\n1. Кто отвечает?"
+        state = materials.save_text(self.project, "questions", questions, 0)
+        with patch.object(materials_api.exporter, "combined_text", return_value="Обсуждение"):
+            result = materials_api.prompt_input(self.project, "answers")
+        self.assertEqual(result["input"], f'{result["prompt"]}\n\nЗаданные вопросы:\n{questions}\n\nТранскрибация:\nОбсуждение')
+        self.assertEqual(materials_api.prompt_input(self.project, "answers", False)["input"], result["prompt"])
+        answer = "**2. Когда начнём?**\nИнформация не представлена"
+        with self.assertRaises(materials.Conflict):
+            materials.save_text(self.project, "answers", answer, 0)
+        materials.save_text(self.project, "answers", answer, state["revision"])
+        self.assertEqual(materials.text_file(self.project, "answers", "txt")[1].decode(), answer)
+        archive = zipfile.ZipFile(io.BytesIO(materials_api.package(self.project, "zip", include_transcript=False).body))
+        self.assertEqual(archive.namelist(), ["Список вопросов.docx", "Ответы на вопросы.docx"])
+        self.assertEqual(materials.text_file(self.project, "questions", "txt")[1].decode(), questions)
+        document = Document(io.BytesIO(archive.read("Список вопросов.docx")))
+        self.assertEqual([paragraph.text for paragraph in document.paragraphs], ["2. Когда начнём?", "1. Кто отвечает?"])
+        diagram = materials_api.prompt_input(self.project, "diagram", False, include_materials=True)
+        self.assertEqual(diagram["input"], diagram["prompt"] + "\n\n---\n\nОтветы на вопросы:\n" + answer)
 
     def test_reorder_disable_delete_edit_survive_reload_and_keep_results(self):
         materials.save_text(self.project, "summary", "Существующий результат", 0)
@@ -36,7 +67,8 @@ class PromptCatalogTests(unittest.TestCase):
         result = prompt_catalog.save(False, items[:-1], 0)
         self.assertEqual(prompt_catalog.get(), result)
         self.assertEqual(materials.get(self.project)["summary"], "Существующий результат")
-        self.assertEqual(result["prompts"][1]["text"], "Новый текст промпта")
+        self.assertEqual([item["id"] for item in result["prompts"]], ["answers", "minutes", "diagram"])
+        self.assertEqual(result["prompts"][0]["text"], "Новый текст промпта")
 
     def test_conflicts_and_idempotent_retries(self):
         state = self.install(self.custom())

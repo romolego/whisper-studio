@@ -25,10 +25,9 @@
 
 ## Какие модели скачиваются
 
-Если в старой установке использовалась GigaAM v4, после установки Studio
-запустите `.\.venv\Scripts\python.exe -m scripts.install_gigaam --model both`
-или выберите `ctc` либо `rnnt` отдельно. Затем выберите модель в настройках
-распознавания. [Режимы и установка GigaAM](INSTALL.md#дополнительные-модели-gigaam-v4)
+Обычная установка включает GigaAM v4 CTC для файлов и диктовки. Если нужна RNN-T,
+добавьте её командой `.\.venv\Scripts\python.exe -m scripts.install_gigaam --model rnnt`.
+[Режимы и установка GigaAM](INSTALL.md#модели-gigaam-v4)
 
 Дополнительная русская модель пунктуации
 `cointegrated/rubert-base-lesha17-punctuation` устанавливается в `models/punctuation-ru`,

@@ -4,17 +4,18 @@ from difflib import SequenceMatcher
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from . import cancellation, gpu_turns, hallucinations, storage, remote_client
+from . import cancellation, gigaam, gpu_turns, hallucinations, storage, remote_client
 from .cancellation import CancelledJob
-from .transcriber import _load_model, punctuation_prompt
+from .transcriber import _load_model, cpu_threads, punctuation_prompt
 
 
 @dataclass(frozen=True)
 class DictationCandidate:
     text: str
-    language: str
+    language: str | None
     score: float
     words: int = 0
     repetition: float = 0.0
@@ -391,10 +392,70 @@ def _transcribe_candidate(
     )
 
 
+def _recognize_whisper(fragment_id: str, fragment: dict) -> DictationCandidate:
+    model, _ = _load_model(fragment["language"])
+    forced_language = (
+        None if fragment["language"] == "auto" else fragment["language"]
+    )
+    if fragment["quality"] == "fast":
+        selected = _transcribe_candidate(
+            fragment_id,
+            model,
+            fragment,
+            forced_language,
+            _dictation_initial_prompt(fragment["language"]),
+            _FAST_PROFILE,
+        )
+    else:
+        # Первый точный проход обязан быть тем же безопасным
+        # результатом, что и fast. Накопленный контекст получает только
+        # уточняющий beam: так он может улучшить продолжение, но не
+        # портит контрольную копию.
+        selected = _transcribe_candidate(
+            fragment_id,
+            model,
+            fragment,
+            forced_language,
+            _dictation_initial_prompt(fragment["language"]),
+            _ACCURATE_BASELINE_PROFILE,
+        )
+        cancellation.check(fragment_id)
+        duration = float(fragment.get("duration_seconds") or 0.0)
+        run_second_pass = (
+            not _SECOND_PASS_MIN_SECONDS
+            or duration >= _SECOND_PASS_MIN_SECONDS
+            or not _candidate_is_usable(selected)
+        )
+        if run_second_pass:
+            try:
+                beam = _transcribe_candidate(
+                    fragment_id,
+                    model,
+                    fragment,
+                    forced_language,
+                    _accurate_prompt(fragment),
+                    _ACCURATE_BEAM_PROFILE,
+                )
+            except CancelledJob:
+                raise
+            except Exception:
+                # Второй проход — уточнение, а не обязательный этап.
+                # Его сбой не повод выбрасывать уже готовую расшифровку
+                # первого прохода и заставлять пользователя всё
+                # повторять.
+                if not _candidate_is_usable(selected):
+                    raise
+                beam = None
+            if beam is not None:
+                selected = _select_candidate(selected, beam)
+    return selected
+
+
 @remote_client.task_scope
 def transcribe_dictation_fragment(fragment_id: str) -> None:
     fragment = storage.get_dictation_fragment(fragment_id)
     started = time.perf_counter()
+    model_key = fragment.get("model", "studio")
     storage.update_dictation_fragment(
         fragment_id,
         status="processing",
@@ -408,81 +469,27 @@ def transcribe_dictation_fragment(fragment_id: str) -> None:
         # диктовку до конца файла, как было раньше (до часа на реальных
         # записях). Подробности в backend/gpu_turns.py.
         with gpu_turns.interactive():
-            model, _ = _load_model(fragment["language"])
-            forced_language = (
-                None if fragment["language"] == "auto" else fragment["language"]
-            )
-            if fragment["quality"] == "fast":
-                selected = _transcribe_candidate(
-                    fragment_id,
-                    model,
-                    fragment,
-                    forced_language,
-                    _dictation_initial_prompt(fragment["language"]),
-                    _FAST_PROFILE,
+            if model_key in gigaam.CHECKPOINTS:
+                segments, _ = gigaam.transcribe(
+                    model_key, Path(fragment["audio_path"]), fragment_id, threads=cpu_threads(),
                 )
+                cleaned_text = " ".join(segment.text.strip() for segment in segments if segment.text.strip())
+                if not cleaned_text:
+                    raise RuntimeError("GigaAM v4 не распознала речь. Исходное аудио сохранено.")
+                detected_language = None
             else:
-                # Первый точный проход обязан быть тем же безопасным
-                # результатом, что и fast. Накопленный контекст получает только
-                # уточняющий beam: так он может улучшить продолжение, но не
-                # портит контрольную копию.
-                selected = _transcribe_candidate(
-                    fragment_id,
-                    model,
-                    fragment,
-                    forced_language,
-                    _dictation_initial_prompt(fragment["language"]),
-                    _ACCURATE_BASELINE_PROFILE,
-                )
-                cancellation.check(fragment_id)
-                duration = float(fragment.get("duration_seconds") or 0.0)
-                run_second_pass = (
-                    not _SECOND_PASS_MIN_SECONDS
-                    or duration >= _SECOND_PASS_MIN_SECONDS
-                    or not _candidate_is_usable(selected)
-                )
-                if run_second_pass:
-                    try:
-                        beam = _transcribe_candidate(
-                            fragment_id,
-                            model,
-                            fragment,
-                            forced_language,
-                            _accurate_prompt(fragment),
-                            _ACCURATE_BEAM_PROFILE,
-                        )
-                    except CancelledJob:
-                        raise
-                    except Exception:
-                        # Второй проход — уточнение, а не обязательный этап.
-                        # Его сбой не повод выбрасывать уже готовую расшифровку
-                        # первого прохода и заставлять пользователя всё
-                        # повторять.
-                        if not _candidate_is_usable(selected):
-                            raise
-                        beam = None
-                    if beam is not None:
-                        selected = _select_candidate(selected, beam)
-
-        if not _candidate_is_usable(selected):
-            raise RuntimeError(_unusable_candidate_error(selected))
-        # Между завершением второго прохода и записью результата пользователь
-        # всё ещё может нажать «Остановить». Без этой проверки отменённый
-        # фрагмент иногда успевал сохраниться как completed.
-        # Диктовка страдает от галлюцинаций сильнее длинных файлов: фрагмент
-        # короткий, и дописанная в тишине подпись занимает в нём заметную долю.
-        # Пустой результат после чистки — честный ответ «речи не было»,
-        # он лучше подписи автора субтитров в тексте сообщения.
-        #
-        # Чистка стоит до проверки отмены, а не после: проверка обязана быть
-        # последним действием перед записью, это отдельно закреплено мутацией
-        # в tests/test_dictation_mutations.py.
-        cleaned_text, _ = hallucinations.clean_text(selected.text)
+                selected = _recognize_whisper(fragment_id, fragment)
+                if not _candidate_is_usable(selected):
+                    raise RuntimeError(_unusable_candidate_error(selected))
+                cleaned_text, _ = hallucinations.clean_text(selected.text)
+                detected_language = selected.language
+        # Отмена, полученная при распознавании или чистке текста, имеет
+        # приоритет перед сохранением результата. Аудио остаётся для повтора.
         cancellation.check(fragment_id)
         storage.complete_dictation_fragment(
             fragment_id,
             cleaned_text,
-            selected.language,
+            detected_language,
             time.perf_counter() - started,
         )
     except CancelledJob:

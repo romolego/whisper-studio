@@ -555,6 +555,8 @@ a {
 }
 
 .prompt-title { display: block; margin-bottom: 11px; font-size: 12px; }
+.answer-questions { display: grid; gap: 5px; margin-top: 12px; font-size: 12px; font-weight: 600; }
+.answer-questions textarea { width: 100%; padding: 8px; resize: vertical; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; font-weight: 400; }
 
 .prompt-copy-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 11px; }
 

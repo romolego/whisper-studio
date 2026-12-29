@@ -53,7 +53,8 @@ export default function PromptTools({ transcript, transcriptLoading, onNotice, a
     setOpen(id);
   }
   const saved = store.persisted;
-  const hasMaterials = !!saved && (!!saved.summary.trim() || !!saved.minutes.trim() || saved.images.length > 0 || Object.values(saved.texts || {}).some(text => text.trim()));
+  const questions = materialText(store.data, "questions");
+  const hasMaterials = !!saved && (!!saved.summary.trim() || !!saved.minutes.trim() || !!saved.questions?.trim() || !!saved.answers?.trim() || saved.images.length > 0 || Object.values(saved.texts || {}).some(text => text.trim()));
 
   useEffect(() => { if (store.error) onNotice(store.error); }, [store.error, onNotice]);
 
@@ -192,21 +193,24 @@ export default function PromptTools({ transcript, transcriptLoading, onNotice, a
                   {transcript !== undefined && (
                     <button
                       type="button"
-                      disabled={copying || transcriptLoading || !transcript.trim()}
-                      title={transcriptLoading ? "Готовлю текущий вариант текста…" : !transcript.trim() ? "В текущем виде нет текста для копирования" : "Добавить текст с текущими настройками просмотра"}
+                      disabled={copying || transcriptLoading || !transcript.trim() || (prompt.id === "answers" && !!projectId && !store.data)}
+                      title={transcriptLoading ? "Готовлю текущий вариант текста…" : !transcript.trim() ? "В текущем виде нет текста для копирования" : prompt.id === "answers" && questions.trim() ? "Скопировать промпт, список вопросов и текущую транскрибацию" : "Добавить текст с текущими настройками просмотра"}
                       onClick={() => {
-                        if (!transcriptLoading && transcript.trim()) copy(promptWithTranscript(prompt.text, transcript), true);
+                        if (!transcriptLoading && transcript.trim()) {
+                          const list = prompt.id === "answers" ? questions : "";
+                          void copy(promptWithTranscript(prompt.text, transcript, list), true, list.trim() ? "Промпт, вопросы и транскрибация скопированы" : undefined);
+                        }
                       }}
                     >
                       Промпт + транскрибация
                     </button>
                   )}
-                  {prompt.type === "images" && transcript !== undefined && store.data &&
-                    (store.data.summary.trim() || store.data.minutes.trim() || Object.values(store.data.texts || {}).some(text => text.trim())) && <button type="button"
-                      disabled={copying || store.busy || transcriptLoading || !transcript.trim()}
-                      title="Промпт, заполненные резюме и протокол, затем текущая транскрибация"
+                  {prompt.type === "images" && projectId && store.data &&
+                    (store.data.summary.trim() || store.data.minutes.trim() || store.data.answers?.trim() || Object.values(store.data.texts || {}).some(text => text.trim())) && <button type="button"
+                      disabled={copying || store.busy || transcriptLoading}
+                      title="Добавить резюме, протокол, ответы на вопросы и другие заполненные материалы. Если есть транскрибация, она тоже попадёт в промпт."
                       onClick={() => {
-                        const text = transcript;
+                        const text = transcript ?? "";
                         setCopying(true);
                         void (async () => {
                           try {
@@ -214,7 +218,9 @@ export default function PromptTools({ transcript, transcriptLoading, onNotice, a
                             const response = await fetch(store.base, { cache: "no-store" });
                             if (!response.ok) throw new Error("Не удалось получить сохранённые материалы");
                             const material = await response.json() as Materials;
-                            if (alive.current) await copy(diagramWithMaterials(prompt.text, text, material.summary, material.minutes, Object.entries(material.texts || {}).map(([id, text]) => ({ label: material.definitions?.[id]?.label || "Материал", text }))), true,
+                            const extra = [{ label: "Ответы на вопросы", text: material.answers || "" },
+                              ...Object.entries(material.texts || {}).map(([id, text]) => ({ label: material.definitions?.[id]?.label || "Материал", text }))];
+                            if (alive.current) await copy(diagramWithMaterials(prompt.text, text, material.summary, material.minutes, extra), true,
                               "Промпт для схемы со всеми материалами скопирован");
                           } catch (reason) {
                             if (alive.current) onNotice(reason instanceof Error ? reason.message : "Не удалось скопировать материалы");
@@ -223,6 +229,12 @@ export default function PromptTools({ transcript, transcriptLoading, onNotice, a
                       }}>Промпт + все материалы</button>}
                 </div>
                 <pre className="prompt-content" tabIndex={0}>{prompt.text}</pre>
+                {prompt.id === "answers" && projectId && <label className="answer-questions">
+                  Список вопросов
+                  <textarea rows={3} value={questions} disabled={!store.data} maxLength={2000000}
+                    placeholder="Оставьте поле пустым, чтобы ИИ выделил вопросы из разговора"
+                    onChange={event => store.edit("questions", event.target.value)} onBlur={() => void store.flush()} />
+                </label>}
                 </>}
               </section>
             </div>

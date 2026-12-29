@@ -17,12 +17,12 @@ import zipfile
 from pathlib import Path
 
 import av
-from docx import Document
 
 from . import exporter, storage, prompt_catalog
+from .material_docx import render_docx as _docx
 from .project_locks import project_lock
 
-TEXT_KINDS = {"summary": "Резюме", "minutes": "Протокол"}
+TEXT_KINDS = {"summary": "Резюме", "minutes": "Протокол", "questions": "Список вопросов", "answers": "Ответы на вопросы"}
 logger = logging.getLogger(__name__)
 
 
@@ -44,6 +44,9 @@ def _load(root: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {
             "schema_version": 1, "revision": 0, "updated_at": None, "summary": "", "minutes": "", "images": []}
+        if isinstance(data, dict):
+            data.setdefault("answers", "")
+            data.setdefault("questions", "")
         valid = (isinstance(data, dict) and type(data.get("schema_version")) is int and data["schema_version"] == 1
                  and type(data.get("revision")) is int and data["revision"] >= 0
                  and all(isinstance(data.get(kind), str) and len(data[kind]) <= 2_000_000 for kind in TEXT_KINDS)
@@ -113,28 +116,6 @@ def get(project_id: str) -> dict:
         return _load(_root(project_id))
 
 
-def _docx(text: str, title: str | None = None) -> bytes:
-    document = Document()
-    if title:
-        document.add_heading(title, 0)
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        heading = re.match(r"^(#{1,6})\s+(.*)", line)
-        bullet = re.match(r"^\s*[-*•]\s+(.*)", line)
-        paragraph = (document.add_heading(level=min(3, len(heading[1]))) if heading
-                     else document.add_paragraph(style="List Bullet" if bullet else None))
-        value = heading[2] if heading else bullet[1] if bullet else line
-        value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", value)
-        for part in re.split(r"(\*\*.*?\*\*)", value):
-            run = paragraph.add_run(part[2:-2] if part.startswith("**") and part.endswith("**") else part)
-            if part.startswith("**") and part.endswith("**"):
-                run.bold = True
-    output = io.BytesIO()
-    document.save(output)
-    return output.getvalue()
-
-
 def _definition(data: dict, kind: str, expected: str) -> dict:
     if kind in TEXT_KINDS and expected == "text":
         return {"label": TEXT_KINDS[kind], "type": "text"}
@@ -184,7 +165,7 @@ def save_text(project_id: str, kind: str, text: str, revision: int) -> dict:
 
 
 def _text_files(kind: str, text: str) -> dict[str, bytes | None]:
-    contents = {"txt": text.encode("utf-8"), "docx": _docx(text)} if text.strip() else {}
+    contents = {"txt": text.encode("utf-8"), "docx": _docx(text, markdown=kind != "questions")} if text.strip() else {}
     base = TEXT_KINDS[kind] if kind in TEXT_KINDS else f"custom/{kind}/Текст"
     return {f"{base}.{ext}": contents.get(ext) for ext in ("txt", "docx")}
 
@@ -323,7 +304,7 @@ def text_file(project_id: str, kind: str, extension: str) -> tuple[str, bytes]:
         raise ValueError("Материал ещё не заполнен")
     label = TEXT_KINDS[kind] if kind in TEXT_KINDS else f"{storage.safe_file_name(definition['label'], fallback='Материал')} [{kind}]"
     return (f"{label}.{extension}", text.encode("utf-8") if extension == "txt"
-            else _docx(text))
+            else _docx(text, markdown=kind != "questions"))
 
 
 def package_files(project_id: str, include_transcript: bool, transcript_format: str,
@@ -356,7 +337,7 @@ def package_files(project_id: str, include_transcript: bool, transcript_format: 
             if not text.strip():
                 raise ValueError("Транскрибация в выбранном виде пуста. Измените фильтр или исключите её из пакета.")
             files.append((f"Транскрибация.{transcript_format}", text.encode("utf-8")
-                          if transcript_format == "txt" else _docx(text, title="Транскрибация")))
+                          if transcript_format == "txt" else _docx(text, title="Транскрибация", markdown=False)))
         return files
 
 

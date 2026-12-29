@@ -5,6 +5,7 @@
     [string]$CudaVariant = "auto",
     [switch]$Plan,
     [switch]$SkipDiarization,
+    [switch]$SkipGigaAM,
     [switch]$SkipFrontend
 )
 
@@ -80,6 +81,7 @@ if ($Plan) {
         diarization_environment = $selectedDiarizationVenv
         install_cuda_libraries = ($installDevice -eq "cuda")
         skip_diarization = [bool]$SkipDiarization
+        install_gigaam_ctc = (-not ($SkipDiarization -or $SkipGigaAM))
     } | ConvertTo-Json
     exit 0
 }
@@ -492,6 +494,12 @@ else {
 if (Test-Path -LiteralPath $venvPython) {
     $code = Invoke-External $venvPython @("-m", "scripts.configure_runtime", "--device", $Device)
     if ($code -ne 0) { Write-Fail "Не удалось сохранить выбор устройства" }
+    elseif (-not ($SkipDiarization -or $SkipGigaAM)) {
+        Write-Step "GigaAM v4 CTC"
+        $code = Invoke-External $venvPython @("-m", "scripts.install_gigaam", "--model", "ctc")
+        if ($code -eq 0) { Write-Ok "Модель GigaAM v4 CTC на месте" }
+        else { Write-Fail "Не удалось установить GigaAM v4 CTC. Повторите установку модели." }
+    }
     $checkArguments = @("-m", "scripts.check_runtime", "--device", $installDevice)
     if (-not $SkipDiarization) {
         $checkArguments += @("--diarization-python", $selectedDiarizationPython)

@@ -79,12 +79,12 @@ def _mutate_long_context_tail() -> str:
 
 def _mutate_second_pass_not_isolated() -> str:
     return SOURCE.replace(
-        "                    except CancelledJob:\n"
-        "                        raise\n"
-        "                    except Exception:",
-        "                    except CancelledJob:\n"
-        "                        raise\n"
-        "                    except ZeroDivisionError:",
+        "            except CancelledJob:\n"
+        "                raise\n"
+        "            except Exception:",
+        "            except CancelledJob:\n"
+        "                raise\n"
+        "            except ZeroDivisionError:",
     )
 
 
@@ -105,17 +105,17 @@ def _mutate_longer_beam_wins() -> str:
 
 def _mutate_final_quality_guard_removed() -> str:
     return SOURCE.replace(
-        "        if not _candidate_is_usable(selected):\n"
-        "            raise RuntimeError(_unusable_candidate_error(selected))\n",
+        "                if not _candidate_is_usable(selected):\n"
+        "                    raise RuntimeError(_unusable_candidate_error(selected))\n",
         "",
     )
 
 
 def _mutate_short_bad_baseline_skips_recovery() -> str:
     return SOURCE.replace(
-        "                    or duration >= _SECOND_PASS_MIN_SECONDS\n"
-        "                    or not _candidate_is_usable(selected)\n",
-        "                    or duration >= _SECOND_PASS_MIN_SECONDS\n",
+        "            or duration >= _SECOND_PASS_MIN_SECONDS\n"
+        "            or not _candidate_is_usable(selected)\n",
+        "            or duration >= _SECOND_PASS_MIN_SECONDS\n",
     )
 
 
@@ -130,10 +130,10 @@ def _mutate_final_cancellation_check_removed() -> str:
 
 def _mutate_baseline_receives_previous_context() -> str:
     return SOURCE.replace(
-        '                    _dictation_initial_prompt(fragment["language"]),\n'
-        "                    _ACCURATE_BASELINE_PROFILE,",
-        "                    _accurate_prompt(fragment),\n"
-        "                    _ACCURATE_BASELINE_PROFILE,",
+        '            _dictation_initial_prompt(fragment["language"]),\n'
+        "            _ACCURATE_BASELINE_PROFILE,",
+        "            _accurate_prompt(fragment),\n"
+        "            _ACCURATE_BASELINE_PROFILE,",
     )
 
 

@@ -11,7 +11,7 @@ export default function MaterialsResults({ api, projectId, onNotice }: { api: st
   const [imageId, setImageId] = useState<string | null>(null);
   const saved = store.persisted;
   if (!saved) return null;
-  const textKinds = ["summary", "minutes", ...Object.keys(saved.texts || {})]
+  const textKinds = ["summary", "minutes", "answers", ...Object.keys(saved.texts || {})]
     .filter(kind => open === kind || materialText(saved, kind).trim());
   if (!textKinds.length && !saved.images.length) return null;
   const viewer = store.data?.images.find(image => image.id === imageId);
@@ -26,7 +26,7 @@ export default function MaterialsResults({ api, projectId, onNotice }: { api: st
         }).catch(reason => onNotice(reason.message));
       }}>Открыть папку</button></div>
     {textKinds.map(kind => {
-      const label = kind === "summary" ? "Резюме" : kind === "minutes" ? "Протокол" : saved.definitions?.[kind]?.label || "Материал";
+      const label = kind === "summary" ? "Резюме" : kind === "minutes" ? "Протокол" : kind === "answers" ? "Ответы на вопросы" : saved.definitions?.[kind]?.label || "Материал";
       return <article className="material-result" key={kind}>
         <div className="material-result-row"><strong>{label}</strong><div className="prompt-copy-actions">
           <button type="button" aria-expanded={open === kind} onClick={() => { void store.flush(); setOpen(open === kind ? null : kind); }}>{open === kind ? "Свернуть" : "Открыть"} {label.toLowerCase()}</button>

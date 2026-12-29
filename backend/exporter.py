@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from docx import Document
+from .material_docx import render_docx
 
 from . import hallucinations, paragraphs, storage
 from .project_locks import project_lock
@@ -415,20 +415,7 @@ def combined_text(
 
 
 def write_docx(title: str, text: str, target: Path) -> Path:
-    """Word из готового текста: пустые строки в документе не нужны.
-
-    Абзацы отделяются друг от друга пустой строкой, но в Word отступ между
-    абзацами задаёт сам стиль. Если переносить разделители как есть, документ
-    получает вдвое больше пустых абзацев, чем содержательных.
-    """
-    document = Document()
-    document.add_heading(title, level=0)
-    for line in text.splitlines():
-        if line.startswith("## "):
-            document.add_heading(line[3:], level=1)
-        elif line.strip():
-            document.add_paragraph(line)
-    document.save(target)
+    target.write_bytes(render_docx(text, title, markdown=False))
     return target
 
 

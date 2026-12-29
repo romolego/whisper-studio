@@ -4,8 +4,10 @@ import tempfile
 import sqlite3
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from backend import storage
+from backend import dictation, gigaam, storage
 
 
 class DictationContinuationTests(unittest.TestCase):
@@ -47,6 +49,32 @@ class DictationContinuationTests(unittest.TestCase):
             storage.DB_PATH,
         ) = self.original_paths
         self.temp_dir.cleanup()
+
+    def test_default_model_prefers_installed_ctc_until_a_choice_is_saved(self) -> None:
+        with patch.object(gigaam, "require_ready", side_effect=RuntimeError):
+            self.assertEqual(storage.get_settings()["dictation_default_model"], "studio")
+        with patch.object(gigaam, "require_ready"):
+            self.assertEqual(storage.get_settings()["dictation_default_model"], "gigaam-v4-ctc")
+            storage.update_settings({"dictation_default_model": "studio"})
+            self.assertEqual(storage.get_settings()["dictation_default_model"], "studio")
+
+    def test_worker_uses_the_model_saved_with_the_fragment(self) -> None:
+        message = storage.create_dictation_message()
+        path = storage.dictation_message_dir(message["id"]) / "speech.webm"
+        fragment = storage.create_dictation_fragment(
+            "gigaam-fragment", message["id"], path, "audio/webm", 2, "auto", "fast",
+            model="gigaam-v4-rnnt",
+        )
+        storage.update_settings({"dictation_default_model": "studio"})
+        with (
+            patch.object(gigaam, "transcribe", return_value=([SimpleNamespace(text="Ответ.")], "cpu")) as recognize,
+            patch.object(dictation, "cpu_threads", return_value=2),
+            patch.object(dictation, "_load_model") as whisper,
+        ):
+            dictation.transcribe_dictation_fragment(fragment["id"])
+        recognize.assert_called_once_with("gigaam-v4-rnnt", path, fragment["id"], threads=2)
+        whisper.assert_not_called()
+        self.assertEqual(storage.get_dictation_fragment(fragment["id"])["transcript"], "Ответ.")
 
     def test_continuation_is_joined_before_message_is_confirmed(self) -> None:
         message = storage.create_dictation_message()

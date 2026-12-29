@@ -10,7 +10,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from .gigaam import TRANSCRIPTION_MODELS
+from . import gigaam
 from .project_locks import project_lock
 
 
@@ -29,7 +29,6 @@ PAGE_SIZE_VALUES: set[str] = {"10", "20", "50", "100", "500", "1000", "all"}
 DEFAULT_SETTINGS: dict[str, str] = {
     "materials_include_transcript": "on",
     "materials_transcript_format": "txt",
-    "default_transcription_model": "studio",
     "default_language": "ru",
     "default_quality": "accurate",
     "default_timestamps": "segments",
@@ -90,7 +89,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
 SETTING_VALUES: dict[str, set[str]] = {
     "materials_include_transcript": {"on", "off"},
     "materials_transcript_format": {"txt", "docx"},
-    "default_transcription_model": set(TRANSCRIPTION_MODELS),
+    "default_transcription_model": set(gigaam.TRANSCRIPTION_MODELS),
     "default_language": {"ru", "en", "auto"},
     "default_quality": {"fast", "accurate"},
     "default_timestamps": {"none", "segments", "words"},
@@ -100,6 +99,7 @@ SETTING_VALUES: dict[str, set[str]] = {
     "default_view_formatting": {"formatted", "plain"},
     "default_view_speakers": {"off", "on"},
     "default_diarization": {"off", "on"},
+    "dictation_default_model": set(gigaam.DICTATION_MODELS),
     "dictation_default_language": {"ru", "en", "auto"},
     "dictation_default_quality": {"fast", "accurate"},
     "dictation_insert_mode": {"end", "cursor"},
@@ -283,6 +283,7 @@ def init_db() -> None:
                 transcript TEXT NOT NULL DEFAULT '',
                 language TEXT NOT NULL DEFAULT 'ru',
                 quality TEXT NOT NULL DEFAULT 'accurate',
+                model TEXT NOT NULL DEFAULT 'studio',
                 detected_language TEXT,
                 processing_seconds REAL,
                 error TEXT,
@@ -373,6 +374,8 @@ def init_db() -> None:
             db.execute(
                 "ALTER TABLE dictation_messages ADD COLUMN project_id TEXT"
             )
+        if "model" not in _column_names(db, "dictation_fragments"):
+            db.execute("ALTER TABLE dictation_fragments ADD COLUMN model TEXT NOT NULL DEFAULT 'studio'")
 
         media_columns = _column_names(db, "media_uploads")
         if "source_path" not in media_columns:
@@ -413,6 +416,12 @@ def init_db() -> None:
             WHERE status = 'processing'
             """
         )
+        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            # Older versions seeded Whisper into every database. Let this slot
+            # follow the available default again. New explicit choices persist.
+            db.execute("DELETE FROM settings WHERE key = ? AND value_json = ?",
+                       ("default_transcription_model", json.dumps("studio")))
+            db.execute("PRAGMA user_version = 1")
         for key, value in DEFAULT_SETTINGS.items():
             db.execute(
                 "INSERT OR IGNORE INTO settings(key, value_json) VALUES (?, ?)",
@@ -437,6 +446,16 @@ def get_settings() -> dict[str, str]:
             settings[row["key"]] = value
         elif row["key"] in PATH_SETTING_KEYS and isinstance(value, str) and value:
             settings[row["key"]] = value
+    model_settings = ("default_transcription_model", "dictation_default_model")
+    if any(key not in settings for key in model_settings):
+        try:
+            gigaam.require_ready(gigaam.DEFAULT_MODEL)
+        except RuntimeError:
+            model = "studio"
+        else:
+            model = gigaam.DEFAULT_MODEL
+        for key in model_settings:
+            settings.setdefault(key, model)
     # Пути только для показа. Их нельзя менять, поэтому в DEFAULT_SETTINGS и
     # SETTING_VALUES их нет; интерфейсу они нужны, чтобы не держать у себя
     # захардкоженные «E:\whisper\...».
@@ -2221,6 +2240,7 @@ def create_dictation_fragment(
     language: str,
     quality: str,
     *,
+    model: str = "studio",
     status: str = "queued",
     error: str | None = None,
 ) -> dict[str, Any]:
@@ -2228,6 +2248,8 @@ def create_dictation_fragment(
         raise ValueError("Некорректный язык")
     if quality not in {"fast", "accurate"}:
         raise ValueError("Некорректный режим")
+    if model not in gigaam.DICTATION_MODELS:
+        raise ValueError("Некорректная модель диктовки")
     stamp = utc_now()
     with connect() as db:
         message = db.execute(
@@ -2250,9 +2272,9 @@ def create_dictation_fragment(
             """
             INSERT INTO dictation_fragments(
                 id, message_id, position, audio_path, mime_type,
-                duration_seconds, status, language, quality,
+                duration_seconds, status, language, quality, model,
                 error, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 fragment_id,
@@ -2264,6 +2286,7 @@ def create_dictation_fragment(
                 status,
                 language,
                 quality,
+                model,
                 error,
                 stamp,
             ),
@@ -2322,7 +2345,7 @@ def update_dictation_fragment(
 def complete_dictation_fragment(
     fragment_id: str,
     transcript: str,
-    detected_language: str,
+    detected_language: str | None,
     processing_seconds: float,
 ) -> dict[str, Any]:
     clean = transcript.strip()

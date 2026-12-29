@@ -12,7 +12,9 @@ source only; models, recordings, credentials and runtime environments are ignore
   or `-Device auto` to detect hardware. No Docker or WSL is required.
 - Invoke `scripts/install.ps1` directly rather than the BAT launcher, which pauses
   for keyboard input. The installer sets up dependencies and downloads the pinned
-  Whisper and Nemotron checkpoints. Do not substitute different models silently.
+  GigaAM v4 CTC, Whisper and Nemotron checkpoints. A ready CTC is the default
+  for new file recognition and dictation unless the installation explicitly
+  selects another model. Do not substitute different models silently.
 - Stop this installation's running service before upgrading its libraries.
   Preserve existing projects, credentials and working GPU environments. Do not
   delete `.venv_diarization_gpu` or replace its CUDA build with a CPU build.
